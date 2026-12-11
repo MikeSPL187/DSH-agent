@@ -423,6 +423,13 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     return { error: firstAttemptError ?? new Error(`${label}: initial connection failed`) }
   })
 
+  const rootHolder = ctx.root as unknown as Record<symbol, Map<string, ConnectionHandle> | undefined>
+  const existingRegistry = rootHolder[MCP_INSPECTOR_REGISTRY_KEY]
+  const registry = existingRegistry ?? new Map<string, ConnectionHandle>()
+  if (existingRegistry === undefined) {
+    rootHolder[MCP_INSPECTOR_REGISTRY_KEY] = registry
+  }
+
   const handle: ConnectionHandle = {
     ready,
     instructions: () => serverInstructions,
@@ -522,12 +529,6 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     },
   }
 
-  const rootHolder = ctx.root as unknown as Record<symbol, Map<string, ConnectionHandle> | undefined>
-  let registry = rootHolder[MCP_INSPECTOR_REGISTRY_KEY]
-  if (registry === undefined) {
-    registry = new Map<string, ConnectionHandle>()
-    rootHolder[MCP_INSPECTOR_REGISTRY_KEY] = registry
-  }
   registry.set(config.serverName, handle)
 
   return handle

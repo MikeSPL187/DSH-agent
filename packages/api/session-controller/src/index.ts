@@ -628,12 +628,12 @@ export class SessionController extends TypertRemoteService {
           messages.push({ role: 'user', content: [{ type: 'text', text }] })
         }
       } else if (event.type === 'assistant/message') {
-        const text = event.data.content
+        const text = event.data.message.content
           .filter((b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text')
           .map(b => b.text)
           .join('')
         if (text.length > 0) {
-          messages.push({ ...event.data, content: [{ type: 'text', text }] })
+          messages.push({ ...event.data.message, content: [{ type: 'text', text }] })
         }
       }
     }

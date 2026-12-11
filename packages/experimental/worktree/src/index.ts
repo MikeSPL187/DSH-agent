@@ -24,8 +24,8 @@ export type { CreatedWorktree, CreateWorktreeRequest, RemovedWorktree, WorktreeE
 export function parseWorktreePorcelain(stdout: string, repositoryRoot?: string): WorktreeEntry[] {
   const blocks = stdout.replace(/\r\n/g, '\n').trim().split(/\n\n+/).filter(Boolean)
   const entries: WorktreeEntry[] = []
-  for (let i = 0; i < blocks.length; i++) {
-    const lines = blocks[i].split('\n')
+  for (const [i, block] of blocks.entries()) {
+    const lines = block.split('\n')
     let path = ''
     let head = ''
     let branch = ''

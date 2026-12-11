@@ -58,13 +58,13 @@ async function runGitSafe(cwd: string, args: readonly string[], signal?: AbortSi
 export function parseWorkspaceWorktrees(stdout: string, repositoryRoot?: string): WorkspaceWorktreeView[] {
   const blocks = stdout.replace(/\r\n/g, '\n').trim().split(/\n\n+/).filter(Boolean)
   const items: WorkspaceWorktreeView[] = []
-  for (let i = 0; i < blocks.length; i++) {
+  for (const [i, block] of blocks.entries()) {
     let path = ''
     let head = ''
     let branch = ''
     let bare = false
     let detached = false
-    for (const line of blocks[i].split('\n')) {
+    for (const line of block.split('\n')) {
       if (line.startsWith('worktree ')) path = line.slice('worktree '.length).trim()
       else if (line.startsWith('HEAD ')) head = line.slice('HEAD '.length).trim()
       else if (line.startsWith('branch ')) {
@@ -131,7 +131,7 @@ export class WorktreeController extends TypertRemoteService {
     const root = await this.resolveRepoRoot(repoDir, signal)
     const branch = (name !== undefined && name.trim().length > 0) ? name.trim() : `worktree-${randomUUID().slice(0, 8)}`
     if (!validateBranchName(branch)) {
-      throw new RemoteError('gateway/bad-request', 'invalid worktree branch name', { branch })
+      throw new RemoteError('gateway/bad-request', 'invalid worktree branch name', {})
     }
     const revision = (from !== undefined && from.trim().length > 0) ? from.trim() : 'HEAD'
     await runGitSafe(root, ['check-ref-format', `refs/heads/${branch}`], signal)
@@ -139,7 +139,7 @@ export class WorktreeController extends TypertRemoteService {
     const destination = resolve(join(root, '.agents', 'worktrees', branch))
     const pool = resolve(join(root, '.agents', 'worktrees'))
     if (!destination.startsWith(`${pool}/`) && destination !== pool) {
-      throw new RemoteError('gateway/bad-request', 'worktree destination escapes pool directory', { branch })
+      throw new RemoteError('gateway/bad-request', 'worktree destination escapes pool directory', {})
     }
     if (existsSync(destination)) {
       throw new RemoteError('worktree/failed', `worktree path already exists: ${destination}`, { reason: 'path exists' })
@@ -183,7 +183,7 @@ export class WorktreeController extends TypertRemoteService {
   private async resolveRepoRoot(repoDir: string, signal: AbortSignal): Promise<string> {
     const trimmed = repoDir.trim()
     if (trimmed.length === 0 || !existsSync(trimmed)) {
-      throw new RemoteError('gateway/bad-request', 'repoDir must name an existing directory', { repoDir })
+      throw new RemoteError('gateway/bad-request', 'repoDir must name an existing directory', {})
     }
     const top = await runGitSafe(resolve(trimmed), ['rev-parse', '--show-toplevel'], signal)
     return resolve(top.trim())
