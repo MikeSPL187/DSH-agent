@@ -1,13 +1,16 @@
 /**
- * DSH Android search commands. The bundled ripgrep binary does not run under proot, so on the DSH Android Host
- * `glob` and `grep` use the system `find` and `grep` through the same subprocess seam as ripgrep. Every model
- * value stays one argv element (no shell layer), and a search root that starts with `-` becomes `./…` so it can
- * never be read as a `find`/`grep` option.
+ * DSH Android search commands. On Debian rootfs images with `ripgrep` installed (`/usr/bin/rg`),
+ * `glob` and `grep` run system `rg` directly (avoiding the incompatible bundled binary). Older
+ * images without `/usr/bin/rg` fall back to system `find` and `grep` through the same subprocess
+ * seam. Every model value stays one argv element (no shell layer), and a search root starting with
+ * `-` becomes `./…` so it can never be parsed as an option.
  * @module @deepseek-ai/dsh-tool-fs-search/src/android
  */
+import { existsSync } from 'node:fs'
 import type { GrepMatch } from './search-core.ts'
 
 /** Executables used on the DSH Android Host (Debian image); absolute because proot breaks spawn's PATH lookup. */
+export const SYSTEM_RG = '/usr/bin/rg'
 const FIND = '/usr/bin/find'
 const GREP = '/usr/bin/grep'
 
@@ -17,6 +20,15 @@ const GREP = '/usr/bin/grep'
  */
 export function androidSearchHost(): boolean {
   return process.env.DSH_ANDROID === '1'
+}
+
+/**
+ * Return the Debian system `rg` path when running on Android and `/usr/bin/rg` is installed.
+ * @param exists - injectable filesystem existence check for unit tests.
+ * @returns `/usr/bin/rg` when available on Android, otherwise `undefined`.
+ */
+export function androidSystemRgPath(exists: (path: string) => boolean = existsSync): string | undefined {
+  return androidSearchHost() && exists(SYSTEM_RG) ? SYSTEM_RG : undefined
 }
 
 /**

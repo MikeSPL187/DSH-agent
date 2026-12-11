@@ -28,6 +28,7 @@ import type { RetainedItems } from '@deepseek-ai/dsh-output-retention'
 import type { SubprocessHandle, SubprocessOutcome, SubprocessOutputRead, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
 import type { SaveTextSpill, SpillRef } from '@deepseek-ai/dsh-spill'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
+import { androidSystemRgPath } from './android.ts'
 
 /**
  * Default cap on the complete raw `rg` stdout the tools will parse (the
@@ -169,6 +170,8 @@ let rgPathPromise: Promise<string> | undefined
  *   when the platform package cannot be resolved.
  */
 export function resolveRgPath(): Promise<string> {
+  const androidRg = androidSystemRgPath()
+  if (androidRg !== undefined) return Promise.resolve(androidRg)
   rgPathPromise ??= Promise.resolve().then(async () => {
     const executable = parse(process.execPath)
     const executableSidecar = process.platform === 'win32'
