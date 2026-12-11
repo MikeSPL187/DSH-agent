@@ -25,7 +25,14 @@ import type {} from '@deepseek-ai/dsh-tools'
 
 export { createMcpToolDefinition } from './tools.ts'
 export type { McpResult, McpToolDefinitionOptions } from './tools.ts'
-export type { ReconnectConfig, ResolvedReconnectPolicy } from './connection.ts'
+export { MCP_INSPECTOR_REGISTRY_KEY } from './connection.ts'
+export type {
+  McpConnectionInspectionSnapshot,
+  McpConnectionLogEntry,
+  McpInspectedResource,
+  ReconnectConfig,
+  ResolvedReconnectPolicy,
+} from './connection.ts'
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'mcp-client'

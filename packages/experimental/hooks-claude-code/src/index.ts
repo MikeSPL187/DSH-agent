@@ -9,7 +9,9 @@
  */
 
 import type {} from '@deepseek-ai/dsh-working-directory'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { Agent, PreStepDecision, TurnBoundaryProjection } from '@deepseek-ai/dsh-agent'
@@ -47,16 +49,14 @@ export const name = 'hooks-claude-code'
 // are read opportunistically via ctx.get so a deployment can omit them.
 export const inject = ['shell', 'sessionProjections', 'workingDirectory']
 
-/** Plugin config: where the CC hook config lives + substitution roots. */
+/** Plugin config: optional static hook config, per-session discovery, and loop caps. */
 export interface Config {
   /**
-   * Path to a `hooks.json` or a settings file whose `hooks` key holds the config.
-   * Process-level: read once at load, a relative path resolves against the process
-   * launch cwd, so one config applies to the whole process.
-   * TODO(per-session-hook-config): per-session discovery of a project-local
-   * `hooks.json` from each `session/new.cwd`.
+   * Optional path to a process-level `hooks.json` or settings file whose `hooks` key holds
+   * the config. In addition, `$DSH_HOME/hooks.json` and `<workdir>/.dsh/hooks.json` are
+   * discovered per session automatically.
    */
-  configPath: string
+  configPath?: string
   /**
    * Replaces `${CLAUDE_PLUGIN_ROOT}` in command strings (the plugin's root dir).
    */
@@ -73,15 +73,39 @@ export interface Config {
   defaultTimeoutMs?: number
   /** Character cap for the `hook/result` event's persisted stderr summary. */
   stderrSummaryMaxChars?: number
+  /** Maximum consecutive forced Stop-hook continuations per turn (default 3). */
+  maxStopContinuations?: number
 }
 
+/** Default cap on consecutive Stop-hook forced continuations per turn. */
+export const DEFAULT_MAX_STOP_CONTINUATIONS = 3
+
 export const Config: z<Config> = z.object({
-  configPath: z.string().required(),
+  configPath: z.string(),
   pluginRoot: z.string(),
   projectDir: z.string(),
   defaultTimeoutMs: z.number().default(DEFAULT_HOOK_TIMEOUT_MS),
   stderrSummaryMaxChars: z.number().default(DEFAULT_STDERR_SUMMARY_MAX_CHARS),
+  maxStopContinuations: z.number().default(DEFAULT_MAX_STOP_CONTINUATIONS),
 })
+
+/**
+ * Merge multiple parsed Claude Code hook configurations in precedence order.
+ * Groups for the same event are concatenated in order.
+ * @param configs - Hook configurations to combine.
+ * @returns Combined hook configuration.
+ */
+export function mergeHookConfigs(...configs: readonly ClaudeCodeHookConfig[]): ClaudeCodeHookConfig {
+  const merged: ClaudeCodeHookConfig = {}
+  for (const cfg of configs) {
+    for (const [event, groups] of Object.entries(cfg)) {
+      if (!groups || groups.length === 0) continue
+      const existing = merged[event]
+      merged[event] = existing ? [...existing, ...groups] : [...groups]
+    }
+  }
+  return merged
+}
 
 /** A stable per-handler id so an invoked/result pair correlates in the log. */
 let handlerCounter = 0
@@ -103,23 +127,67 @@ export function apply(ctx: Context, config: Config): void {
   // Validate before config parsing so a bad value cannot be hidden by its early return.
   const stderrSummaryMaxChars = config.stderrSummaryMaxChars ?? DEFAULT_STDERR_SUMMARY_MAX_CHARS
   assertPositiveInteger('stderrSummaryMaxChars', stderrSummaryMaxChars)
+  const maxStopContinuations = config.maxStopContinuations ?? DEFAULT_MAX_STOP_CONTINUATIONS
+  assertPositiveInteger('maxStopContinuations', maxStopContinuations)
   const defaultTimeoutMs = config.defaultTimeoutMs ?? DEFAULT_HOOK_TIMEOUT_MS
-  // Parse once at load. A read or parse failure logs and registers nothing.
-  let parsed: ClaudeCodeHookConfig = {}
-  try {
-    const raw: unknown = JSON.parse(readFileSync(config.configPath, 'utf8'))
-    const result = parseClaudeCodeConfig(raw, {
-      ...config.pluginRoot !== undefined ? { pluginRoot: config.pluginRoot } : {},
-      ...config.projectDir !== undefined ? { projectDir: config.projectDir } : {},
-    })
-    parsed = result.config
-    for (const s of result.skipped) {
-      ctx.logger.warn(`hooks-claude-code: skipping unsupported "${s.type}" hook on ${s.event} (only command hooks run)`)
+
+  // Cache parsed hook files by `(path, projectDir)` + `mtimeMs` so per-session
+  // discovery adds negligible overhead while picking up edits immediately.
+  const fileCache = new Map<string, { mtimeMs: number; config: ClaudeCodeHookConfig }>()
+
+  function readHooksFile(filePath: string, effectiveProjectDir: string | undefined, warnOnMissing: boolean): ClaudeCodeHookConfig {
+    if (!existsSync(filePath)) {
+      if (warnOnMissing) {
+        ctx.logger.warn(`hooks-claude-code: could not load hook config "${filePath}": file not found`)
+      }
+      return {}
     }
-  } catch (error: unknown) {
-    ctx.logger.warn(`hooks-claude-code: could not load hook config "${config.configPath}": ${String(error)} — no hooks registered`)
-    return
+    try {
+      const st = statSync(filePath)
+      if (!st.isFile()) return {}
+      const cacheKey = `${filePath}\0${effectiveProjectDir ?? ''}`
+      const cached = fileCache.get(cacheKey)
+      if (cached !== undefined && cached.mtimeMs === st.mtimeMs) return cached.config
+      const raw: unknown = JSON.parse(readFileSync(filePath, 'utf8'))
+      const result = parseClaudeCodeConfig(raw, {
+        ...config.pluginRoot !== undefined ? { pluginRoot: config.pluginRoot } : {},
+        ...effectiveProjectDir !== undefined ? { projectDir: effectiveProjectDir } : {},
+      })
+      for (const s of result.skipped) {
+        ctx.logger.warn(`hooks-claude-code: skipping unsupported "${s.type}" hook on ${s.event} (only command hooks run)`)
+      }
+      if (fileCache.size > 64) fileCache.clear()
+      fileCache.set(cacheKey, { mtimeMs: st.mtimeMs, config: result.config })
+      return result.config
+    } catch (error: unknown) {
+      ctx.logger.warn(`hooks-claude-code: could not load hook config "${filePath}": ${String(error)}`)
+      return {}
+    }
   }
+
+  // Parse explicit process-level configPath eagerly for immediate startup diagnostics.
+  const staticParsed = config.configPath !== undefined && config.configPath.trim().length > 0
+    ? readHooksFile(config.configPath, config.projectDir, true)
+    : {}
+
+  function resolveHooksFor(workdir: string | undefined): ClaudeCodeHookConfig {
+    const projectDir = config.projectDir ?? workdir
+    const dshHome = process.env.DSH_HOME && process.env.DSH_HOME.trim().length > 0
+      ? resolve(process.env.DSH_HOME)
+      : join(homedir(), '.dsh')
+    const globalPath = join(dshHome, 'hooks.json')
+    const projectPath = workdir !== undefined ? join(workdir, '.dsh', 'hooks.json') : undefined
+    const configs: ClaudeCodeHookConfig[] = [staticParsed]
+    if (config.configPath !== globalPath) {
+      configs.push(readHooksFile(globalPath, projectDir, false))
+    }
+    if (projectPath !== undefined && projectPath !== config.configPath && projectPath !== globalPath) {
+      configs.push(readHooksFile(projectPath, projectDir, false))
+    }
+    return mergeHookConfigs(...configs)
+  }
+
+  const stopContinuations = new WeakMap<Agent, { turn: number; count: number }>()
 
   // Emit-shaped points run detached, so track their chains; disposal aborts
   // active hooks and drains continuations before resolving.
@@ -146,12 +214,13 @@ export function apply(ctx: Context, config: Config): void {
     payload: Record<string, unknown>,
     opts: { agent?: Agent; turn?: number; directory?: 'committed'; readonly signal: AbortSignal },
   ): Promise<MergedHookOutcome> {
-    const groups = selectHookGroups(parsed[point], matchQuery, 'claude-code')
-    if (groups.length === 0) return mergeHookOutputs([])
-    const outputs: HookOutput[] = []
     const workdir = opts.agent === undefined ? undefined
       : opts.directory === 'committed' ? ctx.workingDirectory.get(opts.agent.session)
         : await ctx.workingDirectory.ensure(opts.agent, opts.signal)
+    const activeConfig = resolveHooksFor(workdir)
+    const groups = selectHookGroups(activeConfig[point], matchQuery, 'claude-code')
+    if (groups.length === 0) return mergeHookOutputs([])
+    const outputs: HookOutput[] = []
     // CLAUDE_PROJECT_DIR: an explicit config value wins; otherwise default it to the session
     // workspace (the same dir the hook runs in).
     const projectDir = config.projectDir ?? workdir
@@ -271,11 +340,18 @@ export function apply(ctx: Context, config: Config): void {
   })
 
   // A blocking Stop hook steers at the stopping boundary, which makes the
-  // machine observe pending input and run another step.
-  // TODO(stop-loop-guard): cap consecutive forced continuations; hooks must self-limit meanwhile.
+  // machine observe pending input and run another step. Consecutive forced
+  // continuations within a turn are capped at `maxStopContinuations` (default 3).
   ctx.on('agent/turn-stopping', async ({ agent, turn, signal }): Promise<void> => {
-    const merged = await runPoint('Stop', '', stopPayload(agent), { agent, turn, signal })
+    const state = stopContinuations.get(agent)
+    const count = state !== undefined && state.turn === turn ? state.count : 0
+    const merged = await runPoint('Stop', '', stopPayload(agent, count > 0), { agent, turn, signal })
     if (merged.decision === 'deny') {
+      if (count >= maxStopContinuations) {
+        ctx.logger.warn(`hooks-claude-code: Stop hook reached maxStopContinuations (${maxStopContinuations}) on turn ${turn} — allowing stop`)
+        return
+      }
+      stopContinuations.set(agent, { turn, count: count + 1 })
       // A blocking Stop hook forces continuation.
       const text = merged.reason ?? 'continue: blocked by Stop hook'
       agent.steer(createUserMessage({ content: [{ type: 'text', text }], source: CONTEXT_SOURCE }))
@@ -348,8 +424,8 @@ function preToolPayload(exec: ToolExecution): Record<string, unknown> {
 function postToolPayload(exec: ToolExecution, result: ToolExecutionResult): Record<string, unknown> {
   return { ...base(exec.agent, 'PostToolUse'), tool_name: exec.name, tool_input: exec.arguments, tool_use_id: exec.callId, tool_response: blocksToText(result.content) }
 }
-function stopPayload(agent: Agent): Record<string, unknown> {
-  return { ...base(agent, 'Stop'), stop_hook_active: false }
+function stopPayload(agent: Agent, stopHookActive = false): Record<string, unknown> {
+  return { ...base(agent, 'Stop'), stop_hook_active: stopHookActive }
 }
 /**
  * Build a SubagentStart/SubagentStop payload from the CC base (the child's

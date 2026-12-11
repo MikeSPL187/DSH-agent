@@ -36,6 +36,14 @@ export interface AgentPresetDocument {
   readonly description?: string
 }
 
+/** Result of synchronizing dynamic `.dsh/agents/*.md` presets. */
+export interface AgentPresetSyncValue {
+  /** Dynamic preset ids currently loaded after sync. */
+  readonly loaded: readonly string[]
+  /** Stale dynamic preset ids removed during sync. */
+  readonly removed: readonly string[]
+}
+
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface RemoteErrorDetailsMap {
     /** No declaration supplies the requested identity. */

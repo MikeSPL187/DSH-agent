@@ -110,6 +110,12 @@ export interface ConnectionHandle extends ServerContext {
    * whether a failed startup is fatal via `failOnStartupError`.
    */
   ready: Promise<ConnectionOutcome>
+  /** Live inspector snapshot for the MCP inspector controller. */
+  inspect(): McpConnectionInspectionSnapshot
+  /** List live MCP resources when connected, returning an empty list otherwise. */
+  listResourcesSafe(signal?: AbortSignal): Promise<readonly McpInspectedResource[]>
+  /** Reset failure counters and trigger an immediate fresh connection generation. */
+  reconnectNow(): Promise<void>
   /**
    * Stop reconnection, close the negotiating transport or live client, wait
    * for the in-flight attempt and queued tool syncs to quiesce, then
@@ -117,6 +123,38 @@ export interface ConnectionHandle extends ServerContext {
    */
   dispose(): Promise<void>
 }
+
+/** One log entry retained in a server connection's bounded diagnostic ring buffer. */
+export interface McpConnectionLogEntry {
+  readonly timestamp: number
+  readonly level: 'info' | 'warn' | 'error'
+  readonly message: string
+}
+
+/** Summary of one MCP resource returned by live inspection. */
+export interface McpInspectedResource {
+  readonly uri: string
+  readonly name: string
+  readonly description?: string
+  readonly mimeType?: string
+}
+
+/** Point-in-time live state of one supervised MCP server connection. */
+export interface McpConnectionInspectionSnapshot {
+  readonly serverName: string
+  readonly transport: 'stdio' | 'streamable-http'
+  readonly status: 'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'error'
+  readonly toolNames: readonly string[]
+  readonly connectedAt?: number
+  readonly lastError?: string
+  readonly instructions: string
+  readonly logs: readonly McpConnectionLogEntry[]
+}
+
+/** Process-shared symbol locating the live MCP connection registry on `ctx.root`. */
+export const MCP_INSPECTOR_REGISTRY_KEY = Symbol.for('dsh.mcp.inspector.registry')
+
+const MAX_LOG_ENTRIES = 100
 
 /**
  * Start the supervised connection for one MCP server and keep it alive per
@@ -145,6 +183,13 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
   let disposed = false
   const maxInstructionBytes = config.maxInstructionBytes ?? DEFAULT_MAX_INSTRUCTION_BYTES
   let serverInstructions = ''
+  let status: McpConnectionInspectionSnapshot['status'] = 'connecting'
+  let lastError: string | undefined
+  const logs: McpConnectionLogEntry[] = []
+  const recordLog = (level: McpConnectionLogEntry['level'], message: string): void => {
+    logs.push({ timestamp: Date.now(), level, message })
+    if (logs.length > MAX_LOG_ENTRIES) logs.splice(0, logs.length - MAX_LOG_ENTRIES)
+  }
   /** Current generation: the connecting or connected client; undefined during backoff waits and after final failure. */
   let client: Client | undefined
   /** Transport-aware close operation paired with {@link client}. */
@@ -217,6 +262,9 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
       const message = lostEstablishedConnection
         ? 'connection lost and reconnect is disabled — registered tools will fail until an HMR reload or Host restart'
         : 'connection failed and reconnect is disabled — no tools were registered; reload the plugin or restart the Host to connect'
+      status = 'error'
+      lastError = message
+      recordLog('error', message)
       ctx.logger.error(`${label}: ${message}`)
       return
     }
@@ -233,11 +281,16 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
         disposers = new Map()
         serverInstructions = ''
       })
+      status = 'error'
+      lastError = `giving up after ${policy.maxAttempts} consecutive failed reconnect attempts`
+      recordLog('error', lastError)
       ctx.logger.error(`${label}: giving up after ${policy.maxAttempts} consecutive failed reconnect attempts — tools unregistered; reload the plugin or restart the Host to reconnect`)
       return
     }
     const delayMs = Math.min(policy.maxDelayMs, policy.initialDelayMs * 2 ** (failedAttempts - 1))
     const action = lostEstablishedConnection ? 'connection lost; reconnecting' : 'connection failed; retrying'
+    status = 'reconnecting'
+    recordLog('warn', `${action} in ${delayMs}ms (attempt ${failedAttempts}/${policy.maxAttempts})`)
     ctx.logger.warn(`${label}: ${action} in ${delayMs}ms (attempt ${failedAttempts}/${policy.maxAttempts})`)
     reconnectTimer = setTimeout(() => {
       reconnectTimer = undefined
@@ -328,7 +381,11 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
       if (firstAttemptError === undefined) firstAttemptError = error
       // Disposal clears current ownership before it closes the generation, so
       // only a live supervisor reports an attempt failure.
-      if (isCurrent(generation)) ctx.logger.warn(`${label}: connection attempt failed: ${String(error)}`)
+      if (isCurrent(generation)) {
+        lastError = error instanceof Error ? error.message : String(error)
+        recordLog('warn', `connection attempt failed: ${lastError}`)
+        ctx.logger.warn(`${label}: connection attempt failed: ${String(error)}`)
+      }
       const quiesced = await closeGeneration()
       attemptSettled = true
       settleFailedGeneration(generation, quiesced)
@@ -342,6 +399,9 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     if (!isCurrent(generation)) return
     serverInstructions = instructions
     connectedAt = Date.now()
+    status = 'connected'
+    lastError = undefined
+    recordLog('info', `connected (${disposers.size} tools)`)
     if (failedAttempts > 0) ctx.logger.info(`${label}: reconnected and re-synced tools (attempt ${failedAttempts}/${policy.maxAttempts})`)
   }
 
@@ -363,9 +423,59 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     return { error: firstAttemptError ?? new Error(`${label}: initial connection failed`) }
   })
 
-  return {
+  const handle: ConnectionHandle = {
     ready,
     instructions: () => serverInstructions,
+    inspect: (): McpConnectionInspectionSnapshot => ({
+      serverName: config.serverName,
+      transport: config.transport,
+      status: disposed ? 'disconnected' : status,
+      toolNames: [...disposers.keys()].sort(),
+      ...(connectedAt === undefined ? {} : { connectedAt }),
+      ...(lastError === undefined ? {} : { lastError }),
+      instructions: serverInstructions,
+      logs: [...logs],
+    }),
+    async listResourcesSafe(signal?: AbortSignal): Promise<readonly McpInspectedResource[]> {
+      const generation = client
+      if (!generation || connectedAt === undefined) return []
+      try {
+        const res = await generation.listResources(undefined, {
+          ...(signal === undefined ? {} : { signal }),
+          timeout: Math.min(config.toolCallTimeoutMs, 10_000),
+        })
+        const items = Array.isArray(res?.resources) ? res.resources : []
+        return items.map(item => ({
+          uri: String(item.uri),
+          name: String(item.name ?? item.uri),
+          ...(typeof item.description === 'string' ? { description: item.description } : {}),
+          ...(typeof item.mimeType === 'string' ? { mimeType: item.mimeType } : {}),
+        }))
+      } catch {
+        return []
+      }
+    },
+    async reconnectNow(): Promise<void> {
+      if (disposed) return
+      if (reconnectTimer !== undefined) {
+        clearTimeout(reconnectTimer)
+        reconnectTimer = undefined
+      }
+      const close = closeClient
+      client = undefined
+      closeClient = undefined
+      connectedAt = undefined
+      failedAttempts = 0
+      status = 'connecting'
+      recordLog('info', 'manual reconnect requested')
+      if (close !== undefined) {
+        await close()
+      }
+      await settling
+      if (disposed) return
+      settling = connectGeneration(false)
+      await settling
+    },
     resources: {
       async request(request, exec): Promise<JsonValue> {
         const generation = client
@@ -390,7 +500,9 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     },
     async dispose(): Promise<void> {
       disposed = true
+      status = 'disconnected'
       serverInstructions = ''
+      registry.delete(config.serverName)
       if (reconnectTimer !== undefined) {
         clearTimeout(reconnectTimer)
         reconnectTimer = undefined
@@ -409,4 +521,14 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
       disposers = new Map()
     },
   }
+
+  const rootHolder = ctx.root as unknown as Record<symbol, Map<string, ConnectionHandle> | undefined>
+  let registry = rootHolder[MCP_INSPECTOR_REGISTRY_KEY]
+  if (registry === undefined) {
+    registry = new Map<string, ConnectionHandle>()
+    rootHolder[MCP_INSPECTOR_REGISTRY_KEY] = registry
+  }
+  registry.set(config.serverName, handle)
+
+  return handle
 }
