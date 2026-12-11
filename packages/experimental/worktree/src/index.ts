@@ -205,7 +205,7 @@ export class WorktreeService extends Service {
    * @param signal - cancellation signal.
    * @returns removal confirmation.
    */
-  async remove(agent: Agent, targetPath: string, force = false, signal?: AbortSignal): Promise<RemovedWorktree> {
+  async remove(agent: Agent, targetPath: string, force: boolean = false, signal?: AbortSignal): Promise<RemovedWorktree> {
     const operationSignal = signal === undefined ? this.lifetime.signal : AbortSignal.any([this.lifetime.signal, signal])
     operationSignal.throwIfAborted()
     const trimmed = targetPath.trim()

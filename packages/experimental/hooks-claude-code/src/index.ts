@@ -424,7 +424,7 @@ function preToolPayload(exec: ToolExecution): Record<string, unknown> {
 function postToolPayload(exec: ToolExecution, result: ToolExecutionResult): Record<string, unknown> {
   return { ...base(exec.agent, 'PostToolUse'), tool_name: exec.name, tool_input: exec.arguments, tool_use_id: exec.callId, tool_response: blocksToText(result.content) }
 }
-function stopPayload(agent: Agent, stopHookActive = false): Record<string, unknown> {
+function stopPayload(agent: Agent, stopHookActive: boolean = false): Record<string, unknown> {
   return { ...base(agent, 'Stop'), stop_hook_active: stopHookActive }
 }
 /**
