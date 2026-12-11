@@ -136,6 +136,10 @@ export interface SandboxInternals {
   probeWindowsAcl?: () => boolean
   /** Replaces the private-temp-directory removal at provider dispose (a throwing fake exercises the cleanup-failure path). */
   rmTempDir?: (path: string) => void
+  /** Replaces `process.env.DSH_ANDROID === '1'` for deterministic Android PRoot fallback testing. */
+  androidHost?: boolean
+  /** Replaces `process.env.DSH_ANDROID_CONSENT_ENFORCED === '1'` to ensure fail-closed gating when consent policy is absent. */
+  androidConsentEnforced?: boolean
 }
 
 /** The chain's verdict: which runner confines, and how completely it enforces. */
@@ -334,6 +338,14 @@ export class LocalSandboxProvider extends SandboxProvider {
       })
     }
     const selected = this.selectRunner(policy.mode)
+    if (selected === 'android-consent') {
+      return Promise.resolve<ConfinedArgv>({
+        argv: [...argv],
+        enforcement: 'partial',
+        denialSignatures: [],
+        runnerFailureRules: [],
+      })
+    }
     const runnerArgv = this.runnerArgv(selected.runner, policy)
     return Promise.resolve<ConfinedArgv>({
       argv: [...runnerArgv, '--', ...argv],
@@ -500,9 +512,17 @@ export class LocalSandboxProvider extends SandboxProvider {
    * functional probes in chain order. Fail closed when the platform has no
    * chain or no candidate passes — the command never runs.
    */
-  private selectRunner(mode: ConfinedSandboxMode): SelectedRunner {
+  private selectRunner(mode: ConfinedSandboxMode): SelectedRunner | 'android-consent' {
     this.selectedRunner ??= this.chainVerdict()
-    if (this.selectedRunner === 'unavailable') throw new SandboxUnavailableError(mode)
+    if (this.selectedRunner === 'unavailable') {
+      const isAndroid = this.internals.androidHost ?? (process.env.DSH_ANDROID === '1')
+      const consentEnforced = this.internals.androidConsentEnforced ?? (process.env.DSH_ANDROID_CONSENT_ENFORCED === '1')
+      // Under Android PRoot, neither bwrap nor Landlock is usable in the app UID.
+      // Only when the Android consent deployment policy is explicitly active may execution
+      // proceed with partial enforcement so read-only/workspace-write consent rules govern commands.
+      if (isAndroid && consentEnforced) return 'android-consent'
+      throw new SandboxUnavailableError(mode)
+    }
     return this.selectedRunner
   }
 
