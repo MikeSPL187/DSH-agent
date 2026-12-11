@@ -213,7 +213,7 @@ export class LocalSubprocessRuntime extends SubprocessRuntime {
     }
     this.live.add(handle)
     const control = handle.control
-    if (control !== undefined) {
+    if (control != null) {
       this.controlChannels.add(control)
       control.once('close', () => { this.controlChannels.delete(control) })
     }
