@@ -6,7 +6,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-fs'
 import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { errorChain, ReasoningEffortId, type MessageSource } from '@deepseek-ai/dsh-llm'
+import { errorChain, ReasoningEffortId, type MessageSource, type RequestMessage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-client-file-upload'
 import { canOpenNativePath, nativeFileManager, nativeFileApplications, openNativeFileApplication, openNativeAssociatedPath, revealNativePath } from '@deepseek-ai/dsh-native-command'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -38,6 +38,8 @@ import type {
   SessionAddress,
   SessionAttachmentRequest,
   SessionAttachmentValue,
+  SessionBtwFrame,
+  SessionBtwRequest,
   SessionCancelRequest,
   SessionCancelValue,
   SessionControlFrame,
@@ -588,6 +590,97 @@ export class SessionController extends TypertRemoteService {
     if (session === undefined) return undefined
     const snapshot = this.ctx.sessionProjections.snapshot(session)
     return { kind: 'sequenced', asOfSeq: snapshot.asOfSeq, values: snapshot.values as SessionProjectionValues }
+  }
+
+  /**
+   * Stream an ephemeral side-question answer using the Session's conversation prefix
+   * without writing any event to the durable Session log and with tools disabled.
+   * @param request - Target Session id and ephemeral user prompt.
+   * @param signal - Cancellation owned by the Remote stream carrier.
+   * @returns Stream of text/reasoning deltas terminated by `done` or `error`.
+   */
+  @Remote({ mode: 'stream' })
+  async *btw(request: SessionBtwRequest, signal: AbortSignal): AsyncIterable<SessionBtwFrame> {
+    signal.throwIfAborted()
+    const question = request.prompt.trim()
+    if (question.length === 0) {
+      throw new RemoteError('gateway/bad-request', 'btw prompt must not be empty', {})
+    }
+    if (!this.ctx.remoteAccess.allows({ kind: 'session', id: request.sessionId })) {
+      throw new RemoteError('session/not-found', `session "${request.sessionId}" not found`, { sessionId: request.sessionId })
+    }
+    const inspection = await this.inspect(request.sessionId, signal)
+    signal.throwIfAborted()
+
+    let { provider, model, reasoningEffort } = this.ctx.agentDefaultModel.currentSelection()
+    const messages: RequestMessage[] = []
+    for (const event of inspection.events) {
+      if (event.type === 'request/header') {
+        provider = event.data.header.config.provider
+        model = event.data.header.config.model
+        reasoningEffort = event.data.header.config.reasoningEffort
+      } else if (event.type === 'user/message') {
+        const text = event.data.content
+          .filter((b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text')
+          .map(b => b.text)
+          .join('')
+        if (text.length > 0) {
+          messages.push({ role: 'user', content: [{ type: 'text', text }] })
+        }
+      } else if (event.type === 'assistant/message') {
+        const text = event.data.content
+          .filter((b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text')
+          .map(b => b.text)
+          .join('')
+        if (text.length > 0) {
+          messages.push({ ...event.data, content: [{ type: 'text', text }] })
+        }
+      }
+    }
+    // Keep the most recent turns bounded for low-latency ephemeral answers.
+    const recent = messages.length > 40 ? messages.slice(messages.length - 40) : messages
+    recent.push({ role: 'user', content: [{ type: 'text', text: question }] })
+
+    let inputTokens: number | undefined
+    let outputTokens: number | undefined
+    const maxTokens = request.maxTokens !== undefined && request.maxTokens > 0
+      ? Math.min(request.maxTokens, 4096)
+      : 1024
+    for await (const chunk of this.ctx.llm.stream({
+      provider,
+      model,
+      ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      system: 'Answer this brief ephemeral side-question directly and concisely using the conversation context. Do not call or request any tools.',
+      messages: recent,
+      tools: [],
+      maxTokens,
+      signal,
+    })) {
+      if (chunk.type === 'text-delta' && chunk.text.length > 0) {
+        yield { type: 'delta', text: chunk.text }
+      } else if (chunk.type === 'reasoning-delta' && chunk.text.length > 0) {
+        yield { type: 'reasoning', text: chunk.text }
+      } else if (chunk.type === 'usage') {
+        inputTokens = chunk.usage.inputTokens
+        outputTokens = chunk.usage.outputTokens
+      } else if (chunk.type === 'finish') {
+        if (chunk.reason.kind === 'error') {
+          yield { type: 'error', message: chunk.reason.failure.message }
+          return
+        }
+        yield {
+          type: 'done',
+          ...(inputTokens === undefined ? {} : { inputTokens }),
+          ...(outputTokens === undefined ? {} : { outputTokens }),
+        }
+        return
+      }
+    }
+    yield {
+      type: 'done',
+      ...(inputTokens === undefined ? {} : { inputTokens }),
+      ...(outputTokens === undefined ? {} : { outputTokens }),
+    }
   }
 
   /**

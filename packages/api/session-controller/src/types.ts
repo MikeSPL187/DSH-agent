@@ -598,6 +598,20 @@ export type SessionControlFrame =
   | { readonly type: 'baseline'; readonly value: SessionControlBaseline }
   | ({ readonly type: 'projection' } & SessionProjectionUpdate)
 
+/** Ephemeral side-question request that reads Session context without mutating the durable log. */
+export interface SessionBtwRequest {
+  readonly sessionId: SessionId
+  readonly prompt: string
+  readonly maxTokens?: number
+}
+
+/** One streaming frame returned by `session/btw`. */
+export type SessionBtwFrame =
+  | { readonly type: 'delta'; readonly text: string }
+  | { readonly type: 'reasoning'; readonly text: string }
+  | { readonly type: 'done'; readonly inputTokens?: number; readonly outputTokens?: number }
+  | { readonly type: 'error'; readonly message: string }
+
 declare module '@deepseek-ai/cordis' {
   interface Events {
     /**
