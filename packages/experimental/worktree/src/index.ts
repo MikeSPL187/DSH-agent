@@ -11,9 +11,47 @@ import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { PREPARE_DIRECTORY } from './directory.ts'
 import { runCommand } from './process.ts'
 import type { ProcessConfig } from './process.ts'
-import type { CreatedWorktree, CreateWorktreeRequest } from './types.ts'
+import type { CreatedWorktree, CreateWorktreeRequest, RemovedWorktree, WorktreeEntry } from './types.ts'
 
-export type { CreatedWorktree, CreateWorktreeRequest } from './types.ts'
+export type { CreatedWorktree, CreateWorktreeRequest, RemovedWorktree, WorktreeEntry } from './types.ts'
+
+/**
+ * Parse `git worktree list --porcelain` output into structured entries.
+ * @param stdout - Raw porcelain stdout from `git worktree list --porcelain`.
+ * @param repositoryRoot - Optional canonical primary repository path.
+ * @returns Parsed worktree entries in Git's reported order (first entry is primary).
+ */
+export function parseWorktreePorcelain(stdout: string, repositoryRoot?: string): WorktreeEntry[] {
+  const blocks = stdout.replace(/\r\n/g, '\n').trim().split(/\n\n+/).filter(Boolean)
+  const entries: WorktreeEntry[] = []
+  for (let i = 0; i < blocks.length; i++) {
+    const lines = blocks[i].split('\n')
+    let path = ''
+    let head = ''
+    let branch = ''
+    let bare = false
+    let detached = false
+    for (const line of lines) {
+      if (line.startsWith('worktree ')) path = line.slice('worktree '.length).trim()
+      else if (line.startsWith('HEAD ')) head = line.slice('HEAD '.length).trim()
+      else if (line.startsWith('branch ')) {
+        const ref = line.slice('branch '.length).trim()
+        branch = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref
+      } else if (line === 'bare') bare = true
+      else if (line === 'detached') detached = true
+    }
+    if (path.length === 0) continue
+    entries.push({
+      path,
+      branch,
+      head,
+      bare,
+      detached,
+      main: repositoryRoot !== undefined ? path === repositoryRoot : i === 0,
+    })
+  }
+  return entries
+}
 
 /** Worktree location, generated names, executables, and subprocess resource limits. */
 export interface Config {
@@ -107,13 +145,91 @@ export class WorktreeService extends Service {
   async create(agent: Agent, request: CreateWorktreeRequest = {}, signal?: AbortSignal): Promise<CreatedWorktree> {
     const operationSignal = signal === undefined ? this.lifetime.signal : AbortSignal.any([this.lifetime.signal, signal])
     operationSignal.throwIfAborted()
-    const operation = this.createCheckout(agent, this.resolve(request), operationSignal)
+    const operation = this.createCheckout(agent, this.resolve(request), true, operationSignal)
     this.pending.add(operation)
     try {
       return await operation
     } finally {
       this.pending.delete(operation)
     }
+  }
+
+  /**
+   * Create a fresh branch and worktree without changing the calling Agent's working directory.
+   * Used when spawning an isolated subagent in its own checkout.
+   * @param agent - calling agent whose directory selects the source repository.
+   * @param request - optional new branch name and local base revision.
+   * @param signal - cancellation signal.
+   * @returns canonical checkout path, branch name, pinned commit, and repository root.
+   */
+  async createDetached(agent: Agent, request: CreateWorktreeRequest = {}, signal?: AbortSignal): Promise<CreatedWorktree> {
+    const operationSignal = signal === undefined ? this.lifetime.signal : AbortSignal.any([this.lifetime.signal, signal])
+    operationSignal.throwIfAborted()
+    const operation = this.createCheckout(agent, this.resolve(request), false, operationSignal)
+    this.pending.add(operation)
+    try {
+      return await operation
+    } finally {
+      this.pending.delete(operation)
+    }
+  }
+
+  /**
+   * List all Git worktrees belonging to the calling Agent's repository.
+   * @param agent - calling agent whose working directory selects the repository.
+   * @param signal - cancellation signal.
+   * @returns parsed worktree entries.
+   */
+  async list(agent: Agent, signal?: AbortSignal): Promise<readonly WorktreeEntry[]> {
+    const operationSignal = signal === undefined ? this.lifetime.signal : AbortSignal.any([this.lifetime.signal, signal])
+    operationSignal.throwIfAborted()
+    const cwd = await this.ctx.workingDirectory.ensure(agent, operationSignal)
+    const policy = this.ctx.sandboxPolicy.resolve({ session: agent.session })
+    const run = (directory: string, args: string[]) => runCommand(
+      this.ctx, this.config, policy, directory,
+      [this.config.gitCommand, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args],
+      operationSignal,
+    )
+    const rootOutput = await run(cwd, ['rev-parse', '--show-toplevel'])
+    const rootTarget = await this.ctx.fs.resolve(rootOutput.stdout.replace(/\r?\n$/, ''), { cwd, signal: operationSignal })
+    const repositoryRoot = this.ctx.fs.processPath(rootTarget)
+    const listed = await run(repositoryRoot, ['worktree', 'list', '--porcelain'])
+    return parseWorktreePorcelain(listed.stdout, repositoryRoot)
+  }
+
+  /**
+   * Remove a linked Git worktree (never the primary repository checkout).
+   * @param agent - calling agent whose working directory selects the repository.
+   * @param targetPath - absolute checkout path to remove.
+   * @param force - pass `--force` when removing a dirty worktree.
+   * @param signal - cancellation signal.
+   * @returns removal confirmation.
+   */
+  async remove(agent: Agent, targetPath: string, force = false, signal?: AbortSignal): Promise<RemovedWorktree> {
+    const operationSignal = signal === undefined ? this.lifetime.signal : AbortSignal.any([this.lifetime.signal, signal])
+    operationSignal.throwIfAborted()
+    const trimmed = targetPath.trim()
+    if (trimmed.length === 0) throw new Error('worktree path must not be empty')
+    const cwd = await this.ctx.workingDirectory.ensure(agent, operationSignal)
+    const policy = this.ctx.sandboxPolicy.resolve({ session: agent.session })
+    const run = (directory: string, args: string[]) => runCommand(
+      this.ctx, this.config, policy, directory,
+      [this.config.gitCommand, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args],
+      operationSignal,
+    )
+    const rootOutput = await run(cwd, ['rev-parse', '--show-toplevel'])
+    const rootTarget = await this.ctx.fs.resolve(rootOutput.stdout.replace(/\r?\n$/, ''), { cwd, signal: operationSignal })
+    const repositoryRoot = this.ctx.fs.processPath(rootTarget)
+    const resolvedTarget = await this.ctx.fs.resolve(trimmed, { cwd: repositoryRoot, signal: operationSignal })
+    const canonicalTarget = this.ctx.fs.processPath(resolvedTarget)
+    if (canonicalTarget === repositoryRoot) {
+      throw new Error('cannot remove the primary repository worktree')
+    }
+    const args = force
+      ? ['worktree', 'remove', '--force', '--', canonicalTarget]
+      : ['worktree', 'remove', '--', canonicalTarget]
+    await run(repositoryRoot, args)
+    return { removed: true, path: canonicalTarget }
   }
 
   private resolve(request: CreateWorktreeRequest): WorktreeSpec {
@@ -124,7 +240,7 @@ export class WorktreeService extends Service {
     return { branch, revision }
   }
 
-  private async createCheckout(agent: Agent, { branch, revision }: WorktreeSpec, signal: AbortSignal): Promise<CreatedWorktree> {
+  private async createCheckout(agent: Agent, { branch, revision }: WorktreeSpec, enter: boolean, signal: AbortSignal): Promise<CreatedWorktree> {
     const cwd = await this.ctx.workingDirectory.ensure(agent, signal)
     const policy = this.ctx.sandboxPolicy.resolve({ session: agent.session })
     const run = (directory: string, args: string[], allowedExitCodes?: number[], env?: NodeJS.ProcessEnv) => runCommand(
@@ -167,7 +283,7 @@ export class WorktreeService extends Service {
         }
       }
       await run(path, ['--work-tree', path, 'reset', '--hard', '--no-recurse-submodules', baseCommit], undefined, overrides)
-      const canonicalPath = await this.ctx.workingDirectory.set(agent, path, signal)
+      const canonicalPath = enter ? await this.ctx.workingDirectory.set(agent, path, signal) : path
       return { path: canonicalPath, branch, baseCommit, repositoryRoot }
     } catch (error) {
       throw new Error(`Could not finish worktree ${branch} at ${path}. Any created checkout and branch are retained. ${error instanceof Error ? error.message : String(error)}`, { cause: error })

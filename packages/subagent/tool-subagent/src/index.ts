@@ -222,6 +222,10 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
             type: 'string',
             description: 'Initial child working directory. Relative paths use your current directory; omitted inherits it. Later directory changes in either agent are independent.',
           },
+          worktree: {
+            type: 'boolean',
+            description: 'When true, allocate an isolated Git worktree branch for this subagent so its edits do not conflict with the parent checkout.',
+          },
           description: {
             type: 'string',
             required: true,
@@ -317,9 +321,26 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
             }
           }
           exec.signal.throwIfAborted()
+          let childCwd = args.cwd
+          if (args.worktree === true) {
+            const worktreeService = (runtimeCtx as unknown as {
+              get(name: string): {
+                createDetached?(
+                  agent: Agent,
+                  request?: { name?: string; from?: string },
+                  signal?: AbortSignal,
+                ): Promise<{ path: string }>
+              } | undefined
+            }).get('worktrees')
+            if (worktreeService === undefined || typeof worktreeService.createDetached !== 'function') {
+              throw new Error('subagent worktree: true requires the worktree service to be mounted')
+            }
+            const created = await worktreeService.createDetached(parent, {}, exec.signal)
+            childCwd = created.path
+          }
           const maxDepth = runtimeCtx.subagents.resolveMaxDepth(config.maxDepth)
           const request = {
-            ...args.cwd === undefined ? {} : { cwd: args.cwd },
+            ...childCwd === undefined ? {} : { cwd: childCwd },
             prompt: [{ type: 'text', text: args.prompt }] as ContentBlock[],
             parent,
             ...agentPreset === undefined ? {} : { agentPreset },

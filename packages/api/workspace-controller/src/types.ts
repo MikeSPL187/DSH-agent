@@ -58,6 +58,8 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'directory-picker/exists': { readonly path: string }
     /** The parent is not fully qualified, the name is not one segment, or creation failed. */
     'directory-picker/create-failed': { readonly path: string }
+    /** Worktree operation failed or target directory is not a Git repository. */
+    'worktree/failed': { readonly reason: string }
   }
 }
 
@@ -174,3 +176,27 @@ export type WorkspaceFollowIncrement =
 export type WorkspaceFollowFrame =
   | { readonly type: 'baseline'; readonly value: WorkspaceBaseline }
   | WorkspaceFollowIncrement
+
+/** One Git worktree entry returned by `worktrees/list`. */
+export interface WorkspaceWorktreeView {
+  readonly path: string
+  readonly branch: string
+  readonly head: string
+  readonly bare: boolean
+  readonly detached: boolean
+  readonly main: boolean
+}
+
+/** Created linked worktree returned by `worktrees/create`. */
+export interface WorkspaceWorktreeCreated {
+  readonly path: string
+  readonly branch: string
+  readonly baseCommit: string
+  readonly repositoryRoot: string
+}
+
+/** Receipt returned by `worktrees/remove`. */
+export interface WorkspaceWorktreeRemoved {
+  readonly removed: true
+  readonly path: string
+}

@@ -19,3 +19,25 @@ export interface CreatedWorktree {
   /** Canonical root of the source checkout. */
   repositoryRoot: string
 }
+
+/** One Git worktree discovered by `git worktree list --porcelain`. */
+export interface WorktreeEntry {
+  /** Absolute checkout path. */
+  readonly path: string
+  /** Short branch name (empty when detached or bare). */
+  readonly branch: string
+  /** Checked-out commit SHA. */
+  readonly head: string
+  /** Whether this entry is a bare repository. */
+  readonly bare: boolean
+  /** Whether HEAD is detached. */
+  readonly detached: boolean
+  /** Whether this entry is the primary worktree. */
+  readonly main: boolean
+}
+
+/** Receipt after removing a linked Git worktree. */
+export interface RemovedWorktree {
+  readonly removed: true
+  readonly path: string
+}

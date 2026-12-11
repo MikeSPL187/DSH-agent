@@ -154,6 +154,10 @@
     - id: workspace-controller
       name: '@deepseek-ai/dsh-api-workspace-controller'
 
+    # Git worktree service for isolated subagent & user worktrees.
+    - id: worktree
+      name: '@deepseek-ai/dsh-experimental-worktree'
+
     - id: cordis-host-runner
       name: '@deepseek-ai/dsh-cordis-host-runner'
 
