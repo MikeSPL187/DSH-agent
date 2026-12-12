@@ -6,6 +6,7 @@ export interface PresetDefinition {
   readonly id: string
   readonly name?: string
   readonly description?: string
+  readonly model?: string
   readonly order?: number
   readonly plugins: readonly (Omit<EntryOptions, 'id' | 'disabled'> & { id?: string; disabled?: EntryOptions['disabled'] | JsExpr })[]
 }

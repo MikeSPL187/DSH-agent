@@ -14,6 +14,8 @@ export interface AgentPresetRow {
   readonly name?: string
   /** One sentence on what this preset is for. */
   readonly description?: string
+  /** Optional default model id configured by this preset. */
+  readonly model?: string
   /** Why this preset cannot compose a session; absent when it can. */
   readonly broken?: string
 }
@@ -34,6 +36,8 @@ export interface AgentPresetDocument {
   readonly name?: string
   /** One sentence on what this preset is for. */
   readonly description?: string
+  /** Optional default model id configured by this preset. */
+  readonly model?: string
 }
 
 /** Result of synchronizing dynamic `.dsh/agents/*.md` presets. */

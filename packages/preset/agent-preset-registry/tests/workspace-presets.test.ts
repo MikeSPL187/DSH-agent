@@ -172,4 +172,55 @@ describe('agentPresets/syncWorkspace frontmatter parsing & workspace isolation',
       rmSync(base, { recursive: true, force: true })
     }
   })
+
+  it('parses frontmatter model field and re-registers preset when model changes', async () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-presets-model-')))
+    try {
+      const dshHome = join(base, 'home')
+      const wsDir = join(base, 'project')
+      mkdirSync(join(dshHome, 'agents'), { recursive: true })
+      mkdirSync(join(wsDir, '.dsh', 'agents'), { recursive: true })
+
+      const mdPath = join(wsDir, '.dsh', 'agents', 'architect.md')
+      writeFileSync(
+        mdPath,
+        '---\nname: Architect\ndescription: System planner\nmodel: "deepseek-reasoner"\ntools: [fs, search]\n---\nPlan carefully.\n',
+        'utf8',
+      )
+
+      const registry = new Map<string, PresetDefinition>()
+      let registerCount = 0
+      const manager = new DynamicPresetSyncManager()
+      const hooks = {
+        hasDefinition: (id: string): boolean => registry.has(id),
+        register: async (definition: PresetDefinition): Promise<() => Promise<void>> => {
+          registerCount++
+          registry.set(definition.id, definition)
+          return async () => {
+            registry.delete(definition.id)
+          }
+        },
+      }
+
+      await manager.sync(wsDir, dshHome, hooks)
+      const [scopedId] = manager.workspacePresetIds(wsDir)
+      assert.ok(scopedId !== undefined)
+      assert.equal(registry.get(scopedId)?.model, 'deepseek-reasoner')
+      assert.equal(registerCount, 1)
+
+      // Updating model in frontmatter changes fingerprint and triggers re-registration.
+      writeFileSync(
+        mdPath,
+        '---\nname: Architect\ndescription: System planner\nmodel: "claude-sonnet-4-6"\ntools: [fs, search]\n---\nPlan carefully.\n',
+        'utf8',
+      )
+      await manager.sync(wsDir, dshHome, hooks)
+      assert.equal(registry.get(scopedId)?.model, 'claude-sonnet-4-6')
+      assert.equal(registerCount, 2)
+
+      await manager.disposeAll()
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
 })

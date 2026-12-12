@@ -227,11 +227,20 @@ export class AgentPresetRegistry extends TypertRemoteService {
         id: record.config.id,
         ...(record.config.name === undefined ? {} : { name: record.config.name }),
         ...(record.config.description === undefined ? {} : { description: record.config.description }),
+        ...(record.config.model === undefined ? {} : { model: record.config.model }),
         ...(record.config.order === undefined ? {} : { order: record.config.order }),
         ...(broken === undefined ? {} : { broken }),
       }
     }))
     return rows.sort((a, b) => (a.order ?? Infinity) - (b.order ?? Infinity) || a.id.localeCompare(b.id))
+  }
+
+  /** Read the optional default model id configured by a preset.
+   * @param id Preset identity.
+   * @returns Configured model id, or undefined when none is set.
+   */
+  modelOf(id: string): string | undefined {
+    return this.definitions.get(id)?.config.model
   }
 
   /** Read the selection roster.
@@ -253,7 +262,11 @@ export class AgentPresetRegistry extends TypertRemoteService {
     if (record === undefined) throw new RemoteError('agent-preset/not-found', `Unknown agent preset: ${wanted}`,
       { agentPreset: wanted, available: [...this.definitions.keys()] })
     const broken = await this.diagnostic(record)
-    return { id: wanted, ...(broken === undefined ? {} : { broken }) }
+    return {
+      id: wanted,
+      ...(record.config.model === undefined ? {} : { model: record.config.model }),
+      ...(broken === undefined ? {} : { broken }),
+    }
   }
 
   /** Read one declaration's child plugin list as YAML, for viewing only.
@@ -267,11 +280,15 @@ export class AgentPresetRegistry extends TypertRemoteService {
       return Promise.reject(new RemoteError('agent-preset/not-found', `Unknown agent preset: ${agentPreset}`,
         { agentPreset, available: [...this.definitions.keys()] }))
     }
-    const { id, name, description, plugins } = record.config
+    const { id, name, description, model, plugins } = record.config
     // The Loader's own dialect, so `!!js` conditions read as declared rather than as expression objects.
     const content = dump(plugins, { schema: entryListSchema, noRefs: true, lineWidth: -1 })
     return Promise.resolve({
-      agentPreset: id, content, ...(name === undefined ? {} : { name }), ...(description === undefined ? {} : { description }),
+      agentPreset: id,
+      content,
+      ...(name === undefined ? {} : { name }),
+      ...(description === undefined ? {} : { description }),
+      ...(model === undefined ? {} : { model }),
     })
   }
 
@@ -432,13 +449,18 @@ export class AgentPresetRegistry extends TypertRemoteService {
    */
   compositionInventory(): Promise<AgentPresetComposition[]> {
     return Promise.all([...this.definitions.values()].map(async (record) => {
-      const { id, name, description } = record.config
+      const { id, name, description, model } = record.config
       const broken = await this.diagnostic(record)
       const read = definitionComposition(record.config.plugins, () => { throw new Error('Inactive definition') })
-      return { id, ...(name === undefined ? {} : { name }), ...(description === undefined ? {} : { description }),
+      return {
+        id,
+        ...(name === undefined ? {} : { name }),
+        ...(description === undefined ? {} : { description }),
+        ...(model === undefined ? {} : { model }),
         isDefault: id === this.defaultId,
         ...(broken === undefined ? {} : { broken }),
-        rows: record.generation === undefined ? ('rows' in read ? read.rows : []) : mountedCompositionRows(record.generation.mount.tree) }
+        rows: record.generation === undefined ? ('rows' in read ? read.rows : []) : mountedCompositionRows(record.generation.mount.tree),
+      }
     }))
   }
 }

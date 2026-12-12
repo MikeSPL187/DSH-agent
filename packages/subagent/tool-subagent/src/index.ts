@@ -301,11 +301,27 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
           const agentPreset = presets.resolve(args as PresetSelectionRequest)
           const modelRequest = args as DelegationModelRequest
           const parentOptions = parentAgentOptionsForDelegation(parent)
+          const presetRawModel = agentPreset !== undefined && subagentProvider.capabilities.agentOptions
+            ? runtimeCtx.get('agentPresets')?.modelOf?.(agentPreset)?.trim()
+            : undefined
+          const presetModel = presetRawModel !== undefined && presetRawModel.length > 0 ? presetRawModel : undefined
+          const presetRouteOptions: AgentOptions | undefined = presetModel !== undefined && config.agentOptions?.model === undefined
+            ? (() => {
+                const baseProvider = config.agentOptions?.provider ?? providerRouteDefaults?.provider ?? parentOptions.provider
+                return baseProvider !== undefined
+                  ? { provider: baseProvider, model: presetModel }
+                  : { model: presetModel }
+              })()
+            : undefined
+          const hasPresetRoute = presetRouteOptions !== undefined
           const requiresRoutePreflight = hasDelegationModelRequest(modelRequest)
             || hasConfiguredLlmSelection(config.agentOptions)
-          const configuredChildAgentOptions = requiresRoutePreflight && providerRouteDefaults !== undefined
-            ? { ...providerRouteDefaults, ...config.agentOptions }
+          const effectiveConfigOptions = presetRouteOptions !== undefined
+            ? { ...config.agentOptions, ...presetRouteOptions }
             : config.agentOptions
+          const configuredChildAgentOptions = (requiresRoutePreflight || hasPresetRoute) && providerRouteDefaults !== undefined
+            ? { ...providerRouteDefaults, ...effectiveConfigOptions }
+            : effectiveConfigOptions
           const requestedChildAgentOptions = requestedAgentOptions(
             parentOptions,
             configuredChildAgentOptions,
@@ -318,8 +334,8 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
             requestedChildAgentOptions,
             modelRequest,
           )
-          if (requiresRoutePreflight) {
-            const llm = runtimeCtx.get('llm')
+          const llm = runtimeCtx.get('llm')
+          if (requiresRoutePreflight || (hasPresetRoute && llm !== undefined && requestedChildAgentOptions?.provider !== undefined)) {
             if (llm === undefined) {
               throw new Error('cannot resolve the selected child LLM route because the `llm` service is unavailable')
             }

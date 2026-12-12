@@ -5,6 +5,7 @@ export interface AgentPreset {
   readonly id: string
   readonly name?: string
   readonly description?: string
+  readonly model?: string
   readonly order?: number
   readonly broken?: string
 }

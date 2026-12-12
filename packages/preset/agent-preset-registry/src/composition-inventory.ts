@@ -40,6 +40,10 @@ export interface AgentPresetComposition {
   readonly id: string
   /** Display name the preset published. */
   readonly name?: string
+  /** One sentence on what this preset is for. */
+  readonly description?: string
+  /** Optional default model id configured by this preset. */
+  readonly model?: string
   /** Whether a session naming no preset composes this one. */
   readonly isDefault: boolean
   /** Why this preset's rows cannot be read; absent when {@link rows} answers. */

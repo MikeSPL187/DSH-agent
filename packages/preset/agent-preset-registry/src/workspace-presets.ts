@@ -50,6 +50,7 @@ interface ParsedFrontmatter {
   readonly id?: string
   readonly name?: string
   readonly description?: string
+  readonly model?: string
   readonly tools?: readonly string[]
   readonly disallowedTools?: readonly string[]
   readonly order?: number
@@ -187,11 +188,13 @@ function parseFrontmatter(raw: string): ParsedFrontmatter {
   const id = str('id')
   const name = str('name')
   const description = str('description')
+  const model = str('model')
   const order = num('order')
   return {
     ...(id === undefined ? {} : { id }),
     ...(name === undefined ? {} : { name }),
     ...(description === undefined ? {} : { description }),
+    ...(model === undefined ? {} : { model }),
     ...(tools === undefined ? {} : { tools }),
     ...(disallowedTools === undefined ? {} : { disallowedTools }),
     ...(order === undefined ? {} : { order }),
@@ -454,6 +457,7 @@ export function parseMarkdownAgentPreset(
     id,
     name: parsed.name ?? id,
     ...(parsed.description === undefined ? {} : { description: parsed.description }),
+    ...(parsed.model === undefined ? {} : { model: parsed.model }),
     order: parsed.order ?? 100,
     plugins,
   }
