@@ -13,6 +13,7 @@
     "src/directory-picker.ts",
     "src/feed.ts",
     "src/default-directory.ts",
+    "src/worktree-security.ts",
     "src/worktrees.ts"
   ],
   "references": [

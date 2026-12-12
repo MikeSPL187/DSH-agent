@@ -1,17 +1,28 @@
 /**
  * Host Remote owner for the `worktrees` namespace (`worktrees/list`, `worktrees/create`,
- * `worktrees/remove`) backed by hook-safe Git subprocess calls.
+ * `worktrees/remove`) backed by workspace-authorized, symlink-safe, hook/filter-safe
+ * Git subprocess calls.
  *
  * @module @deepseek-ai/dsh-api-workspace-controller/src/worktrees.ts
  */
 
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-api-remote-access'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import type { WorkspaceId } from '@deepseek-ai/dsh-workspace'
+import {
+  assertNoSymlinkSegments,
+  buildDisabledGitFilterEnv,
+  resolveAuthorizedWorkspaceDir,
+  validateRepoRootInWorkspace,
+  validateWorktreeCreateDestination,
+  validateWorktreeRemoveTarget,
+} from './worktree-security.ts'
 import type {
   WorkspaceWorktreeCreated,
   WorkspaceWorktreeRemoved,
@@ -28,22 +39,42 @@ function validateBranchName(branch: string): boolean {
   return branch.split('/').every(part => part.length > 0 && part !== '.' && part !== '..' && SAFE_BRANCH_SEGMENT.test(part))
 }
 
-async function runGitSafe(cwd: string, args: readonly string[], signal?: AbortSignal): Promise<string> {
+async function runGitSafe(
+  cwd: string,
+  args: readonly string[],
+  signal?: AbortSignal,
+  allowedExitCodes?: readonly number[],
+  envOverrides?: NodeJS.ProcessEnv,
+): Promise<string> {
   const fullArgs = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args]
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_NO_LAZY_FETCH: '1',
+    GIT_TERMINAL_PROMPT: '0',
+    ...envOverrides,
+  }
   try {
     const { stdout } = await execFileAsync('git', fullArgs, {
       cwd,
       timeout: GIT_TIMEOUT_MS,
       maxBuffer: GIT_MAX_BUFFER,
       encoding: 'utf8',
-      signal,
+      ...(signal === undefined ? {} : { signal }),
+      env,
     })
     return stdout
   } catch (error: unknown) {
     if (signal?.aborted) {
       throw new RemoteError('gateway/cancelled', 'worktree operation was cancelled', {})
     }
-    const err = error as { stderr?: string; message?: string }
+    const err = error as { code?: number | string; stdout?: string; stderr?: string; message?: string }
+    if (
+      allowedExitCodes !== undefined
+      && typeof err.code === 'number'
+      && allowedExitCodes.includes(err.code)
+    ) {
+      return typeof err.stdout === 'string' ? err.stdout : ''
+    }
     const detail = (err.stderr?.trim() || err.message || String(error)).slice(0, 400)
     throw new RemoteError('worktree/failed', detail, { reason: detail }, { cause: error })
   }
@@ -95,6 +126,8 @@ declare module '@deepseek-ai/cordis' {
 
 /** Host service backing `ctx.remote.worktrees` (`worktrees/list`, `worktrees/create`, `worktrees/remove`). */
 export class WorktreeController extends TypertRemoteService {
+  static inject = ['remoteAccess', 'workspaceRegistry']
+
   /** @param ctx - Host context. */
   constructor(ctx: Context) {
     super(ctx, 'worktreeController', { namespace: 'worktrees' })
@@ -102,19 +135,21 @@ export class WorktreeController extends TypertRemoteService {
 
   /**
    * List all Git worktrees for one repository directory.
-   * @param repoDir - Directory inside a Git repository.
+   * @param repoDir - Directory inside a registered workspace Git repository.
    * @param signal - Cancellation signal.
    * @returns Parsed worktree list.
    */
   @Remote('list')
   async list(repoDir: string, signal: AbortSignal): Promise<readonly WorkspaceWorktreeView[]> {
-    const root = await this.resolveRepoRoot(repoDir, signal)
+    const root = await this.resolveRepoRoot(repoDir, 'worktrees/list', signal)
     const stdout = await runGitSafe(root, ['worktree', 'list', '--porcelain'], signal)
     return parseWorkspaceWorktrees(stdout, root)
   }
 
   /**
    * Create a linked Git worktree under `<repoRoot>/.agents/worktrees/<branch>`.
+   * Uses `git worktree add --no-checkout` with all `filter.*` drivers neutralized via
+   * `GIT_CONFIG_COUNT`, followed by a filter-disabled `reset --hard --no-recurse-submodules`.
    * @param repoDir - Directory inside the source Git repository.
    * @param name - Optional new branch name; generated when omitted.
    * @param from - Optional local commit/branch/tag; defaults to `HEAD`.
@@ -128,7 +163,7 @@ export class WorktreeController extends TypertRemoteService {
     from: string | undefined,
     signal: AbortSignal,
   ): Promise<WorkspaceWorktreeCreated> {
-    const root = await this.resolveRepoRoot(repoDir, signal)
+    const root = await this.resolveRepoRoot(repoDir, 'worktrees/create', signal)
     const branch = (name !== undefined && name.trim().length > 0) ? name.trim() : `worktree-${randomUUID().slice(0, 8)}`
     if (!validateBranchName(branch)) {
       throw new RemoteError('gateway/bad-request', 'invalid worktree branch name', {})
@@ -136,21 +171,57 @@ export class WorktreeController extends TypertRemoteService {
     const revision = (from !== undefined && from.trim().length > 0) ? from.trim() : 'HEAD'
     await runGitSafe(root, ['check-ref-format', `refs/heads/${branch}`], signal)
     const baseCommit = (await runGitSafe(root, ['rev-parse', '--verify', '--end-of-options', `${revision}^{commit}`], signal)).trim()
-    const destination = resolve(join(root, '.agents', 'worktrees', branch))
-    const pool = resolve(join(root, '.agents', 'worktrees'))
-    if (!destination.startsWith(`${pool}/`) && destination !== pool) {
-      throw new RemoteError('gateway/bad-request', 'worktree destination escapes pool directory', {})
+
+    let pool: string
+    let destination: string
+    try {
+      const checked = validateWorktreeCreateDestination(root, branch)
+      pool = checked.pool
+      destination = checked.destination
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new RemoteError('worktree/failed', detail, { reason: detail }, { cause: error })
     }
-    if (existsSync(destination)) {
-      throw new RemoteError('worktree/failed', `worktree path already exists: ${destination}`, { reason: 'path exists' })
+
+    mkdirSync(pool, { recursive: true })
+    try {
+      writeFileSync(join(pool, '.gitignore'), '*\n', { flag: 'wx' })
+    } catch (error: unknown) {
+      const err = error as NodeJS.ErrnoException
+      if (err.code !== 'EEXIST') throw error
     }
     mkdirSync(dirname(destination), { recursive: true })
-    await runGitSafe(root, ['worktree', 'add', '-b', branch, '--', destination, baseCommit], signal)
+    try {
+      assertNoSymlinkSegments(root, dirname(destination), true)
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new RemoteError('worktree/failed', detail, { reason: detail }, { cause: error })
+    }
+
+    const repoFilters = await runGitSafe(root, ['config', '--null', '--name-only', '--get-regexp', '^filter\\.'], signal, [0, 1])
+    const addFilterEnv = buildDisabledGitFilterEnv(repoFilters)
+    await runGitSafe(
+      root,
+      ['--work-tree', root, 'worktree', 'add', '--no-checkout', '-b', branch, '--', destination, baseCommit],
+      signal,
+      undefined,
+      addFilterEnv,
+    )
+
+    const worktreeFilters = await runGitSafe(destination, ['config', '--null', '--name-only', '--get-regexp', '^filter\\.'], signal, [0, 1])
+    const checkoutFilterEnv = buildDisabledGitFilterEnv(`${repoFilters}\0${worktreeFilters}`)
+    await runGitSafe(
+      destination,
+      ['--work-tree', destination, 'reset', '--hard', '--no-recurse-submodules', baseCommit],
+      signal,
+      undefined,
+      checkoutFilterEnv,
+    )
     return { path: destination, branch, baseCommit, repositoryRoot: root }
   }
 
   /**
-   * Remove one linked Git worktree (refuses to remove the main checkout).
+   * Remove one linked Git worktree strictly inside `<repoRoot>/.agents/worktrees`.
    * @param repoDir - Directory inside the source Git repository.
    * @param path - Path of the linked worktree to remove.
    * @param force - Pass `--force` when removing a dirty checkout.
@@ -164,14 +235,17 @@ export class WorktreeController extends TypertRemoteService {
     force: boolean | undefined,
     signal: AbortSignal,
   ): Promise<WorkspaceWorktreeRemoved> {
-    const root = await this.resolveRepoRoot(repoDir, signal)
+    const root = await this.resolveRepoRoot(repoDir, 'worktrees/remove', signal)
     const trimmed = path.trim()
     if (trimmed.length === 0) {
       throw new RemoteError('gateway/bad-request', 'worktree path must not be empty', {})
     }
-    const target = resolve(root, trimmed)
-    if (target === root) {
-      throw new RemoteError('worktree/failed', 'cannot remove the main repository worktree', { reason: 'main worktree' })
+    let target: string
+    try {
+      target = validateWorktreeRemoveTarget(root, trimmed)
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new RemoteError('worktree/failed', detail, { reason: detail }, { cause: error })
     }
     const args = force === true
       ? ['worktree', 'remove', '--force', '--', target]
@@ -180,13 +254,27 @@ export class WorktreeController extends TypertRemoteService {
     return { removed: true, path: target }
   }
 
-  private async resolveRepoRoot(repoDir: string, signal: AbortSignal): Promise<string> {
-    const trimmed = repoDir.trim()
-    if (trimmed.length === 0 || !existsSync(trimmed)) {
-      throw new RemoteError('gateway/bad-request', 'repoDir must name an existing directory', {})
+  private async resolveRepoRoot(repoDir: string, action: string, signal: AbortSignal): Promise<string> {
+    let authorized: ReturnType<typeof resolveAuthorizedWorkspaceDir>
+    try {
+      authorized = resolveAuthorizedWorkspaceDir(repoDir, this.ctx.workspaceRegistry.list())
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new RemoteError('worktree/failed', detail, { reason: detail }, { cause: error })
     }
-    const top = await runGitSafe(resolve(trimmed), ['rev-parse', '--show-toplevel'], signal)
-    return resolve(top.trim())
+    if (!this.ctx.remoteAccess.allows({ kind: 'workspace', id: authorized.workspaceId as WorkspaceId })) {
+      throw new RemoteError('remote-access/denied', 'access denied for workspace', {
+        action,
+        reason: 'no-allow',
+      })
+    }
+    const top = await runGitSafe(authorized.canonicalDir, ['rev-parse', '--show-toplevel'], signal)
+    try {
+      return validateRepoRootInWorkspace(authorized.workspaceRoot, top)
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new RemoteError('worktree/failed', detail, { reason: detail }, { cause: error })
+    }
   }
 }
 

@@ -23,7 +23,12 @@ import { McpInspectorController } from './mcp-inspector.ts'
 import type { SettingsDocumentOpenValue } from './types.ts'
 
 export { CredentialsController } from './credentials.ts'
-export { McpInspectorController, parseProjectMcpJson } from './mcp-inspector.ts'
+export {
+  McpInspectorController,
+  parseProjectMcpJson,
+  redactMcpArgs,
+  redactMcpUrl,
+} from './mcp-inspector.ts'
 export type * from './types.ts'
 
 const settingsNamespaceRequestSchema = z.object({ ns: z.string().min(1) })

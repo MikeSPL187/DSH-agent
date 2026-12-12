@@ -11,7 +11,7 @@ import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-tools'
 import type { AgentPresetDocument, AgentPresetRoster, AgentPresetSyncValue } from './types.ts'
 import { entryListProblem, type PresetDefinition } from './definition.ts'
-import { discoverDynamicAgentPresets } from './workspace-presets.ts'
+import { DynamicPresetSyncManager } from './workspace-presets.ts'
 import type { AgentPreset, Config } from './preset.ts'
 import { agentPresetProjectionDefinition } from './session.ts'
 import { auditRows, leakedServices, mountPreset, serviceForMount, type PresetMount } from './mount.ts'
@@ -19,7 +19,20 @@ import { activeCompositionModules, definitionComposition, mountedCompositionRows
 
 export { agentPresetProjectionDefinition } from './session.ts'
 export { entryListProblem, type PresetDefinition } from './definition.ts'
-export { discoverDynamicAgentPresets, loadAgentPresetsFromDir, parseMarkdownAgentPreset } from './workspace-presets.ts'
+export {
+  canonicalWorkspaceKey,
+  discoverDynamicAgentPresets,
+  discoverGlobalAgentPresets,
+  discoverWorkspaceAgentPresets,
+  DynamicPresetSyncManager,
+  loadAgentPresetsFromDir,
+  parseMarkdownAgentPreset,
+  scopedWorkspacePresetId,
+  workspacePresetNamespace,
+  type DynamicPresetSyncHooks,
+  type DynamicPresetSyncResult,
+  type WorkspacePresetDiscovery,
+} from './workspace-presets.ts'
 export { auditRows, leakedServices, type PresetMount, type RowAudit } from './mount.ts'
 export type { AgentPresetInspection } from './composition-inventory.ts'
 export type { AgentPreset, Config } from './preset.ts'
@@ -62,8 +75,7 @@ export class AgentPresetRegistry extends TypertRemoteService {
   private readonly generations = new Map<ScopeKey, Generation>()
   private readonly bindings = new WeakMap<ScopeKey, Binding>()
   private readonly switches = new Map<string, Promise<unknown>>()
-  private readonly dynamicDisposers = new Map<string, () => Promise<void>>()
-  private readonly dynamicSnapshots = new Map<string, string>()
+  private readonly dynamicSync = new DynamicPresetSyncManager()
   private syncChain: Promise<unknown> = Promise.resolve()
 
   constructor(ctx: Context, public config: Config) {
@@ -74,17 +86,15 @@ export class AgentPresetRegistry extends TypertRemoteService {
     ctx.on('session/event', (session, event) => {
       if (event.type === 'agent-preset/selected') ctx.emit('agent-preset/selected', session.id, event.data.agentPreset)
     })
-    ctx.effect(() => () => Promise.allSettled([...this.dynamicDisposers.values()].map(dispose => dispose())).then(() => {
-      this.dynamicDisposers.clear()
-      this.dynamicSnapshots.clear()
-    }), 'agent-preset.dynamic-presets')
+    ctx.effect(() => () => this.dynamicSync.disposeAll(), 'agent-preset.dynamic-presets')
   }
 
   /**
    * Synchronize dynamic markdown agent presets from `$DSH_HOME/agents/*.md` and
-   * `<workspaceDir>/.dsh/agents/*.md` without touching static YAML presets.
-   * @param workspaceDir - Optional workspace directory whose `.dsh/agents/*.md` overlay global presets.
-   * @returns Dynamic preset ids active after sync and stale ids removed.
+   * `<workspaceDir>/.dsh/agents/*.md` without touching static YAML presets or
+   * other workspaces' isolated preset buckets.
+   * @param workspaceDir - Optional workspace directory whose `.dsh/agents/*.md` are synced in isolation.
+   * @returns Dynamic preset ids active after sync and stale ids removed from synced scopes.
    */
   @Remote('syncWorkspace')
   syncWorkspace(workspaceDir?: string): Promise<AgentPresetSyncValue> {
@@ -93,48 +103,12 @@ export class AgentPresetRegistry extends TypertRemoteService {
     return run
   }
 
-  private async performSyncWorkspace(workspaceDir?: string): Promise<AgentPresetSyncValue> {
-    const discovered = discoverDynamicAgentPresets(workspaceDir, process.env.DSH_HOME)
-    const desired = new Map<string, PresetDefinition>()
-    for (const preset of discovered) {
-      // Never shadow a static YAML preset registered outside dynamic sync.
-      if (this.definitions.has(preset.id) && !this.dynamicDisposers.has(preset.id)) continue
-      desired.set(preset.id, preset)
-    }
-
-    const removed: string[] = []
-    for (const [id, dispose] of [...this.dynamicDisposers.entries()]) {
-      if (!desired.has(id)) {
-        this.dynamicDisposers.delete(id)
-        this.dynamicSnapshots.delete(id)
-        await dispose()
-        removed.push(id)
-      }
-    }
-
-    const loaded: string[] = []
-    for (const [id, definition] of desired) {
-      const fingerprint = JSON.stringify(definition)
-      if (this.dynamicSnapshots.get(id) === fingerprint && this.dynamicDisposers.has(id)) {
-        loaded.push(id)
-        continue
-      }
-      const prev = this.dynamicDisposers.get(id)
-      if (prev !== undefined) {
-        this.dynamicDisposers.delete(id)
-        this.dynamicSnapshots.delete(id)
-        await prev()
-      }
-      try {
-        const dispose = await this.register(definition)
-        this.dynamicDisposers.set(id, dispose)
-        this.dynamicSnapshots.set(id, fingerprint)
-        loaded.push(id)
-      } catch (error: unknown) {
-        this.owner.logger.warn(`agent preset dynamic ${id}: ${String(error)}`)
-      }
-    }
-    return { loaded, removed }
+  private performSyncWorkspace(workspaceDir?: string): Promise<AgentPresetSyncValue> {
+    return this.dynamicSync.sync(workspaceDir, process.env.DSH_HOME, {
+      hasDefinition: (id: string): boolean => this.definitions.has(id),
+      register: (definition: PresetDefinition): Promise<() => Promise<void>> => this.register(definition),
+      onWarn: (message: string): void => { this.owner.logger.warn(message) },
+    })
   }
 
   /** Default preset for a subsequently created session. */

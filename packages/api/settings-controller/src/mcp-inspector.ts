@@ -1,27 +1,42 @@
 /**
  * Host owner of the `mcp` Remote namespace: live server listing, tool/resource/log
- * inspection, hot reconnect, and SHA-256 trust verification for workspace `.mcp.json`.
+ * inspection, serialized hot reconnect, remote-access enforcement, `O_NOFOLLOW`
+ * reading, secret redaction, and SHA-256 trust verification for workspace `.mcp.json`.
  *
  * @module @deepseek-ai/dsh-api-settings-controller/src/mcp-inspector.ts
  */
 
-import { createHash, timingSafeEqual } from 'node:crypto'
-import { existsSync, readFileSync, statSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import {
+  KeyedSerialQueue,
+  MAX_PROJECT_MCP_BYTES,
+  parseProjectMcpJson,
+  readRegularFileNoFollow,
+  sha256Matches,
+  validateWorkspaceDirNoSymlink,
+  type WorkspaceBoundaryRecord,
+} from './mcp-security.ts'
 import type {
   McpLogEntry,
   McpProjectReloadResult,
-  McpProjectServerSpec,
   McpResourceSummary,
   McpServerInspection,
   McpServerSummary,
 } from './types.ts'
 
+export {
+  KeyedSerialQueue,
+  parseProjectMcpJson,
+  readRegularFileNoFollow,
+  redactMcpArgs,
+  redactMcpUrl,
+  sha256Matches,
+  validateWorkspaceDirNoSymlink,
+} from './mcp-security.ts'
+
 const MCP_INSPECTOR_REGISTRY_KEY = Symbol.for('dsh.mcp.inspector.registry')
-const MAX_PROJECT_MCP_BYTES = 256 * 1024
-const SERVER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,32}$/
 
 interface LiveMcpConnection {
   inspect(): {
@@ -38,9 +53,21 @@ interface LiveMcpConnection {
   reconnectNow(): Promise<void>
 }
 
+interface RemoteAccessLike {
+  allows(resource: { readonly kind: string; readonly id?: string }): boolean
+}
+
+interface WorkspaceRegistryLike {
+  list(): readonly WorkspaceBoundaryRecord[]
+}
+
 function liveRegistryOf(ctx: Context): Map<string, LiveMcpConnection> {
   const holder = ctx.root as unknown as Record<symbol, Map<string, LiveMcpConnection> | undefined>
   return holder[MCP_INSPECTOR_REGISTRY_KEY] ?? new Map<string, LiveMcpConnection>()
+}
+
+function optionalService<T>(ctx: Context, name: string): T | undefined {
+  return (ctx as unknown as { get(serviceName: string): T | undefined }).get(name)
 }
 
 function toSummary(connection: LiveMcpConnection): McpServerSummary {
@@ -55,56 +82,6 @@ function toSummary(connection: LiveMcpConnection): McpServerSummary {
   }
 }
 
-/**
- * Parse sanitized MCP server entries from a workspace `.mcp.json` raw UTF-8 payload.
- * Never returns environment variable or header secret values.
- * @param raw - Raw UTF-8 JSON content of `.mcp.json`.
- * @returns Sanitized server list and SHA-256 hex digest of the exact file bytes.
- */
-export function parseProjectMcpJson(raw: string): { readonly sha256: string; readonly servers: readonly McpProjectServerSpec[] } {
-  const sha256 = createHash('sha256').update(raw, 'utf8').digest('hex')
-  const parsed: unknown = JSON.parse(raw)
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    throw new Error('.mcp.json root must be a JSON object')
-  }
-  const root = parsed as Record<string, unknown>
-  const container = root.mcpServers ?? root.servers ?? {}
-  if (typeof container !== 'object' || container === null || Array.isArray(container)) {
-    throw new Error('.mcp.json "mcpServers" must be an object')
-  }
-  const servers: McpProjectServerSpec[] = []
-  for (const [name, entry] of Object.entries(container as Record<string, unknown>)) {
-    if (!SERVER_NAME_PATTERN.test(name)) continue
-    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
-    const rec = entry as Record<string, unknown>
-    const url = typeof rec.url === 'string' && rec.url.trim().length > 0 ? rec.url.trim() : undefined
-    const command = typeof rec.command === 'string' && rec.command.trim().length > 0 ? rec.command.trim() : undefined
-    const args = Array.isArray(rec.args)
-      ? rec.args.filter((item): item is string => typeof item === 'string')
-      : undefined
-    if (url !== undefined) {
-      servers.push({ serverName: name, transport: 'streamable-http', url })
-    } else if (command !== undefined) {
-      servers.push({
-        serverName: name,
-        transport: 'stdio',
-        command,
-        ...(args !== undefined ? { args } : {}),
-      })
-    }
-  }
-  return { sha256, servers }
-}
-
-function sha256Matches(actualHex: string, expectedHex: string | undefined): boolean {
-  if (expectedHex === undefined) return false
-  const clean = expectedHex.trim().toLowerCase()
-  if (!/^[0-9a-f]{64}$/.test(clean)) return false
-  const a = Buffer.from(actualHex.toLowerCase(), 'hex')
-  const b = Buffer.from(clean, 'hex')
-  return a.length === b.length && timingSafeEqual(a, b)
-}
-
 declare module '@deepseek-ai/cordis' {
   interface Context {
     /** Host owner of the `mcp` Remote namespace. */
@@ -114,6 +91,8 @@ declare module '@deepseek-ai/cordis' {
 
 /** Host service backing `ctx.remote.mcp` (`mcp/list`, `mcp/inspect`, `mcp/reconnect`, `mcp/reloadProject`). */
 export class McpInspectorController extends TypertRemoteService {
+  private readonly reconnectQueue = new KeyedSerialQueue()
+
   /** @param ctx - Host context sharing the process MCP connection registry. */
   constructor(ctx: Context) {
     super(ctx, 'mcpInspectorController', { namespace: 'mcp' })
@@ -125,6 +104,7 @@ export class McpInspectorController extends TypertRemoteService {
    */
   @Remote('list')
   list(): McpServerSummary[] {
+    this.assertRemoteAccess('mcp/list', { kind: 'global' })
     return [...liveRegistryOf(this.ctx).values()]
       .map(toSummary)
       .sort((a, b) => a.serverName.localeCompare(b.serverName))
@@ -138,6 +118,7 @@ export class McpInspectorController extends TypertRemoteService {
    */
   @Remote('inspect')
   async inspect(serverName: string, signal: AbortSignal): Promise<McpServerInspection> {
+    this.assertRemoteAccess('mcp/inspect', { kind: 'global' })
     const connection = this.requireConnection(serverName)
     const snap = connection.inspect()
     const resources = await connection.listResourcesSafe(signal)
@@ -157,18 +138,23 @@ export class McpInspectorController extends TypertRemoteService {
 
   /**
    * Force an immediate hot reconnect for one mounted MCP server.
+   * Serialized per server name so concurrent reconnect requests never race.
    * @param serverName - Registered MCP server name.
    * @returns Updated server summary after the reconnect attempt settles.
    */
   @Remote('reconnect')
   async reconnect(serverName: string): Promise<McpServerSummary> {
-    const connection = this.requireConnection(serverName)
-    await connection.reconnectNow()
-    return toSummary(connection)
+    this.assertRemoteAccess('mcp/reconnect', { kind: 'global' })
+    return await this.reconnectQueue.enqueue(serverName, async () => {
+      const connection = this.requireConnection(serverName)
+      await connection.reconnectNow()
+      return toSummary(connection)
+    })
   }
 
   /**
-   * Inspect a workspace `.mcp.json` file and verify its SHA-256 trust digest.
+   * Inspect a workspace `.mcp.json` file with remote-access checks, `O_NOFOLLOW`
+   * symlink protection, secret redaction, and SHA-256 trust verification.
    * @param workspaceDir - Canonical workspace directory containing `.mcp.json`.
    * @param trustedSha256 - Previously user-approved SHA-256 hex digest, if any.
    * @returns File path, SHA-256 digest, trust decision, and sanitized server specs.
@@ -179,17 +165,32 @@ export class McpInspectorController extends TypertRemoteService {
     if (trimmed.length === 0) {
       throw new RemoteError('gateway/bad-request', 'workspaceDir must not be empty', {})
     }
-    const configPath = join(resolve(trimmed), '.mcp.json')
-    if (!existsSync(configPath)) {
-      return { path: configPath, sha256: '', trusted: false, servers: [] }
-    }
+    const workspaceRegistry = optionalService<WorkspaceRegistryLike>(this.ctx, 'workspaceRegistry')
+    let validated: { readonly canonicalDir: string; readonly workspaceId?: string }
     try {
-      const st = statSync(configPath)
-      if (!st.isFile() || st.size > MAX_PROJECT_MCP_BYTES) {
-        throw new Error(`.mcp.json exceeds size cap (${MAX_PROJECT_MCP_BYTES} bytes) or is not a regular file`)
+      validated = validateWorkspaceDirNoSymlink(trimmed, workspaceRegistry?.list())
+    } catch (error: unknown) {
+      const reason = error instanceof Error ? error.message : String(error)
+      throw new RemoteError(
+        'mcp/invalid-project',
+        reason,
+        { path: trimmed, reason },
+        { cause: error },
+      )
+    }
+    this.assertRemoteAccess(
+      'mcp/reloadProject',
+      validated.workspaceId !== undefined
+        ? { kind: 'workspace', id: validated.workspaceId }
+        : { kind: 'global' },
+    )
+    const configPath = join(validated.canonicalDir, '.mcp.json')
+    try {
+      const read = readRegularFileNoFollow(configPath, MAX_PROJECT_MCP_BYTES)
+      if (!read.exists) {
+        return { path: configPath, sha256: '', trusted: false, servers: [] }
       }
-      const raw = readFileSync(configPath, 'utf8')
-      const { sha256, servers } = parseProjectMcpJson(raw)
+      const { sha256, servers } = parseProjectMcpJson(read.raw)
       return {
         path: configPath,
         sha256,
@@ -197,12 +198,23 @@ export class McpInspectorController extends TypertRemoteService {
         servers,
       }
     } catch (error: unknown) {
+      const reason = error instanceof Error ? error.message : String(error)
       throw new RemoteError(
         'mcp/invalid-project',
-        error instanceof Error ? error.message : String(error),
-        { path: configPath, reason: error instanceof Error ? error.message : String(error) },
+        reason,
+        { path: configPath, reason },
         { cause: error },
       )
+    }
+  }
+
+  private assertRemoteAccess(action: string, resource: { readonly kind: string; readonly id?: string }): void {
+    const remoteAccess = optionalService<RemoteAccessLike>(this.ctx, 'remoteAccess')
+    if (remoteAccess !== undefined && !remoteAccess.allows(resource)) {
+      throw new RemoteError('mcp/access-denied', `access denied for ${action}`, {
+        action,
+        reason: 'no-allow',
+      })
     }
   }
 

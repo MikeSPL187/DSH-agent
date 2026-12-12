@@ -20,6 +20,7 @@
     "src/media-references.ts",
     "src/model-selection-projection.ts",
     "src/archived-session-gate.ts",
+    "src/btw.ts",
     "src/skill-catalog.ts"
   ],
   "references": [

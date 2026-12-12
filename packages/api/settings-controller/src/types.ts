@@ -29,6 +29,8 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'mcp/not-found': { readonly serverName: string }
     /** Project `.mcp.json` could not be read or parsed safely. */
     'mcp/invalid-project': { readonly path: string; readonly reason: string }
+    /** Caller is not authorized by remoteAccess to invoke this MCP operation. */
+    'mcp/access-denied': { readonly action: string; readonly reason: string }
   }
 }
 
