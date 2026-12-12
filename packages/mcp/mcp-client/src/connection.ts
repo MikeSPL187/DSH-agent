@@ -27,6 +27,7 @@ import type {} from '@deepseek-ai/dsh-credentials'
 import { syncTools } from './tools.ts'
 import type { ToolBridgeOptions, ToolDisposers } from './tools.ts'
 import type { Config } from './index.ts'
+import { quiesceConnectionDisposal } from './reconnect-quiesce.ts'
 
 /** Automatic reconnect policy for one MCP server connection. */
 export interface ReconnectConfig {
@@ -520,18 +521,26 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
         clearTimeout(reconnectTimer)
         reconnectTimer = undefined
       }
-      const close = closeClient
-      client = undefined
-      closeClient = undefined
-      if (close !== undefined && !await close()) {
-        ctx.logger.error(incompleteDisposalMessage)
-      }
-      // Quiesce, don't just request it: the in-flight attempt enqueues its
-      // sync before settling, so awaiting both leaves `disposers` final.
-      await settling
-      await syncChain
-      for (const dispose of disposers.values()) dispose()
-      disposers = new Map()
+      // Quiesce in-flight reconnectNow(), connection attempt, and tool sync
+      // before clearing disposers so a trailing reconnect cannot leak tools.
+      await quiesceConnectionDisposal({
+        takeCloseClient: () => {
+          const close = closeClient
+          client = undefined
+          closeClient = undefined
+          return close
+        },
+        onIncompleteClose: () => {
+          ctx.logger.error(incompleteDisposalMessage)
+        },
+        awaitReconnectChain: () => reconnectChain,
+        awaitSettling: () => settling,
+        awaitSyncChain: () => syncChain,
+        clearDisposers: () => {
+          for (const dispose of disposers.values()) dispose()
+          disposers = new Map()
+        },
+      })
     },
   }
 

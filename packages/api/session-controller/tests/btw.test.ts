@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { Message, MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
-import { buildBtwRequest, streamBtwFrames, type BtwLlmChunk } from '../src/btw.ts'
+import { buildBtwRequest, MAX_BTW_PROMPT_CHARS, normalizeBtwPrompt, streamBtwFrames, type BtwLlmChunk } from '../src/btw.ts'
 
 const DEFAULT_ROUTE = { provider: 'deepseek', model: 'deepseek-chat' } as const
 
@@ -169,5 +169,25 @@ describe('session/btw KV-cache preservation, role alternation, and resilient str
       { type: 'delta', text: 'ignored' },
       { type: 'error', message: 'btw request cancelled' },
     ])
+  })
+
+  it('enforces the 32,768 character prompt limit before trimming and in buildBtwRequest', () => {
+    const exactMax = 'a'.repeat(MAX_BTW_PROMPT_CHARS)
+    assert.equal(normalizeBtwPrompt(exactMax).length, MAX_BTW_PROMPT_CHARS)
+    assert.equal(normalizeBtwPrompt('  hello  '), 'hello')
+
+    assert.throws(() => normalizeBtwPrompt('   '), /must not be empty/)
+    assert.throws(() => normalizeBtwPrompt('a'.repeat(MAX_BTW_PROMPT_CHARS + 1)), /at most 32768/)
+    assert.throws(() => normalizeBtwPrompt(' '.repeat(MAX_BTW_PROMPT_CHARS + 1)), /at most 32768/)
+
+    assert.throws(
+      () => buildBtwRequest({
+        events: [],
+        surfaceMessages: [],
+        defaultRoute: DEFAULT_ROUTE,
+        question: 'x'.repeat(MAX_BTW_PROMPT_CHARS + 1),
+      }),
+      /at most 32768/,
+    )
   })
 })

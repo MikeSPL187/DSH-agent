@@ -106,4 +106,70 @@ describe('agentPresets/syncWorkspace frontmatter parsing & workspace isolation',
       rmSync(base, { recursive: true, force: true })
     }
   })
+
+  it('derives base tools dynamically from registry standard preset and falls back to STANDARD_TOOLS when empty', async () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-presets-std-')))
+    try {
+      const dshHome = join(base, 'home')
+      mkdirSync(join(dshHome, 'agents'), { recursive: true })
+      writeFileSync(
+        join(dshHome, 'agents', 'lsp-helper.md'),
+        '---\nname: LSP Helper\ndisallowedTools: [web]\n---\nUse LSP tools.\n',
+        'utf8',
+      )
+
+      const registry = new Map<string, PresetDefinition>()
+      registry.set('standard', {
+        id: 'standard',
+        name: 'Standard',
+        plugins: [
+          { id: 'persona', name: '@deepseek-ai/dsh-persona', config: { prefix: 'Base' } },
+          { id: 'agent-instructions', name: '@deepseek-ai/dsh-agent-instructions', config: { maxBytes: 4096 } },
+          { id: 'time-context', name: '@deepseek-ai/dsh-time-context' },
+          { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs' },
+          { id: 'tool-lsp', name: '@deepseek-ai/dsh-tool-lsp' },
+          { id: 'tool-web', name: '@deepseek-ai/dsh-tool-web' },
+          { id: 'tool-plugin-manager', name: '@deepseek-ai/dsh-plugin-manager/tools', disabled: true },
+        ],
+      })
+
+      const manager = new DynamicPresetSyncManager()
+      const hooks = {
+        hasDefinition: (id: string): boolean => registry.has(id),
+        register: async (definition: PresetDefinition): Promise<() => Promise<void>> => {
+          registry.set(definition.id, definition)
+          return async () => {
+            registry.delete(definition.id)
+          }
+        },
+        getStandardPlugins: () => {
+          const plugins = registry.get('standard')?.plugins
+          return plugins !== undefined && plugins.length > 0 ? plugins : undefined
+        },
+      }
+
+      await manager.sync(undefined, dshHome, hooks)
+      const dynamicPreset = registry.get('lsp-helper')
+      assert.ok(dynamicPreset !== undefined)
+      const ids = dynamicPreset.plugins.map(p => p.id)
+      assert.ok(ids.includes('tool-lsp'), 'must inherit tool-lsp dynamically from standard preset')
+      assert.ok(ids.includes('tool-fs'))
+      assert.ok(!ids.includes('tool-web'), 'disallowedTools must strip tool-web')
+      assert.ok(!ids.includes('tool-plugin-manager'), 'disabled: true rows must not be inherited by default')
+
+      // Fallback to STANDARD_TOOLS when standard preset has no plugins.
+      registry.set('standard', { id: 'standard', name: 'Standard', plugins: [] })
+      await manager.sync(undefined, dshHome, hooks)
+      const fallbackPreset = registry.get('lsp-helper')
+      assert.ok(fallbackPreset !== undefined)
+      const fallbackIds = fallbackPreset.plugins.map(p => p.id)
+      assert.ok(fallbackIds.includes('tool-bash'))
+      assert.ok(!fallbackIds.includes('tool-lsp'))
+      assert.ok(!fallbackIds.includes('tool-web'))
+
+      await manager.disposeAll()
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
 })

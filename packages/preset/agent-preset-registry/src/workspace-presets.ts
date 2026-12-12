@@ -56,6 +56,15 @@ interface ParsedFrontmatter {
   readonly body: string
 }
 
+/** Single plugin row entry inside a {@link PresetDefinition}. */
+export type PresetPluginRow = PresetDefinition['plugins'][number]
+
+/** Options controlling markdown preset resolution. */
+export interface MarkdownPresetOptions {
+  /** Plugins copied dynamically from the registry's `standard` preset when available. */
+  readonly standardPlugins?: readonly PresetPluginRow[]
+}
+
 /** Result of discovering workspace-scoped project presets. */
 export interface WorkspacePresetDiscovery {
   readonly workspaceKey: string
@@ -67,6 +76,7 @@ export interface WorkspacePresetDiscovery {
 export interface DynamicPresetSyncHooks {
   readonly hasDefinition: (id: string) => boolean
   readonly register: (definition: PresetDefinition) => Promise<() => Promise<void>>
+  readonly getStandardPlugins?: () => readonly PresetPluginRow[] | undefined
   readonly onWarn?: (message: string) => void
 }
 
@@ -198,6 +208,113 @@ function matchesTool(entry: ToolCatalogEntry, token: string): boolean {
   return entry.key === token || entry.id === token || entry.aliases.includes(token)
 }
 
+const BASE_CONTEXT_PLUGIN_IDS = new Set(['persona', 'agent-instructions', 'time-context'])
+
+function matchesStandardRowToken(row: PresetPluginRow, token: string): boolean {
+  const normalizedId = row.id?.toLowerCase()
+  const normalizedName = row.name.toLowerCase()
+  if (normalizedId === token || normalizedName === token) return true
+  if (normalizedId !== undefined && normalizedId.startsWith('tool-') && normalizedId.slice(5) === token) {
+    return true
+  }
+  const strippedName = normalizedName.replace(/^@deepseek-ai\/dsh-(?:experimental-)?/, '')
+  if (strippedName === token || strippedName.replace(/^tool-/, '') === token) {
+    return true
+  }
+  for (const entry of STANDARD_TOOLS) {
+    if ((row.id === entry.id || row.name === entry.name) && matchesTool(entry, token)) {
+      return true
+    }
+  }
+  return false
+}
+
+function isSkillFilesystemRow(row: PresetPluginRow): boolean {
+  return row.id === 'skill-filesystem' || row.name === '@deepseek-ai/dsh-skill-filesystem'
+}
+
+function isToolSkillRow(row: PresetPluginRow): boolean {
+  return row.id === 'tool-skill' || row.name === '@deepseek-ai/dsh-tool-skill'
+}
+
+function resolvePluginsFromStandard(
+  standardPlugins: readonly PresetPluginRow[],
+  personaPrefix: string,
+  allow: readonly string[] | undefined,
+  deny: readonly string[],
+): PresetPluginRow[] {
+  const plugins: PresetPluginRow[] = [
+    {
+      id: 'persona',
+      name: '@deepseek-ai/dsh-persona',
+      config: { prefix: personaPrefix },
+    },
+  ]
+
+  const instructionsRow = standardPlugins.find(r => r.id === 'agent-instructions' || r.name === '@deepseek-ai/dsh-agent-instructions')
+  const timeRow = standardPlugins.find(r => r.id === 'time-context' || r.name === '@deepseek-ai/dsh-time-context')
+  const skillFsRow = standardPlugins.find(isSkillFilesystemRow)
+
+  const defaultInstructions: PresetPluginRow = instructionsRow ?? {
+    id: 'agent-instructions',
+    name: '@deepseek-ai/dsh-agent-instructions',
+    config: { maxBytes: 65536 },
+  }
+  const defaultTime: PresetPluginRow = timeRow ?? {
+    id: 'time-context',
+    name: '@deepseek-ai/dsh-time-context',
+  }
+  if (!deny.some(token => matchesStandardRowToken(defaultInstructions, token))) {
+    plugins.push(defaultInstructions)
+  }
+  if (!deny.some(token => matchesStandardRowToken(defaultTime, token))) {
+    plugins.push(defaultTime)
+  }
+
+  const selectedToolRows: PresetPluginRow[] = []
+  for (const row of standardPlugins) {
+    if (row.id !== undefined && BASE_CONTEXT_PLUGIN_IDS.has(row.id)) continue
+    if (isSkillFilesystemRow(row)) continue
+    if (deny.some(token => matchesStandardRowToken(row, token))) continue
+
+    const isGroup = (row as { group?: unknown }).group === true && Array.isArray(row.config)
+    if (isGroup) {
+      const children = row.config as readonly PresetPluginRow[]
+      const groupAllowed = allow === undefined || allow.some(token => matchesStandardRowToken(row, token))
+      const filteredChildren = children.filter((child) => {
+        if (deny.some(token => matchesStandardRowToken(child, token))) return false
+        if (child.disabled === true && allow === undefined) return false
+        if (groupAllowed) return true
+        return allow.some(token => matchesStandardRowToken(child, token))
+      })
+      if (filteredChildren.length > 0) {
+        selectedToolRows.push({ ...row, config: filteredChildren })
+      }
+      continue
+    }
+
+    if (allow === undefined) {
+      if (row.disabled === true) continue
+      selectedToolRows.push(row)
+    } else if (allow.some(token => matchesStandardRowToken(row, token))) {
+      selectedToolRows.push(row)
+    }
+  }
+
+  const hasToolSkill = selectedToolRows.some(isToolSkillRow)
+  if (hasToolSkill || (allow !== undefined && skillFsRow !== undefined && allow.some(t => matchesStandardRowToken(skillFsRow, t)))) {
+    const candidateSkillFs: PresetPluginRow = skillFsRow ?? {
+      id: 'skill-filesystem',
+      name: '@deepseek-ai/dsh-skill-filesystem',
+    }
+    if (!deny.some(token => matchesStandardRowToken(candidateSkillFs, token))) {
+      plugins.push(candidateSkillFs)
+    }
+  }
+  plugins.push(...selectedToolRows)
+  return plugins
+}
+
 function readPresetFileNoFollow(filePath: string, maxBytes: number): string | undefined {
   let fd: number | undefined
   try {
@@ -273,7 +390,11 @@ export function scopedWorkspacePresetId(workspaceDir: string, localId: string): 
  * @param raw - UTF-8 markdown content with optional YAML frontmatter.
  * @returns Preset definition, or undefined when both id and content are empty.
  */
-export function parseMarkdownAgentPreset(filename: string, raw: string): PresetDefinition | undefined {
+export function parseMarkdownAgentPreset(
+  filename: string,
+  raw: string,
+  options?: MarkdownPresetOptions,
+): PresetDefinition | undefined {
   const parsed = parseFrontmatter(raw)
   const stem = basename(filename, extname(filename))
   const id = sanitizePresetId(parsed.id ?? stem)
@@ -288,38 +409,45 @@ export function parseMarkdownAgentPreset(filename: string, raw: string): PresetD
 
   const allow = parsed.tools
   const deny = parsed.disallowedTools ?? []
-  const selectedTools = STANDARD_TOOLS.filter((entry) => {
-    if (allow !== undefined && !allow.some(token => matchesTool(entry, token))) return false
-    if (deny.some(token => matchesTool(entry, token))) return false
-    return true
-  })
+  const standardPlugins = options?.standardPlugins
+  let plugins: PresetPluginRow[]
 
-  const plugins: PresetDefinition['plugins'][number][] = [
-    {
-      id: 'persona',
-      name: '@deepseek-ai/dsh-persona',
-      config: { prefix: personaPrefix },
-    },
-    {
-      id: 'agent-instructions',
-      name: '@deepseek-ai/dsh-agent-instructions',
-      config: { maxBytes: 65536 },
-    },
-    {
-      id: 'time-context',
-      name: '@deepseek-ai/dsh-time-context',
-    },
-  ]
-
-  if (selectedTools.some(t => t.key === 'skill')) {
-    plugins.push({ id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem' })
-  }
-  for (const tool of selectedTools) {
-    plugins.push({
-      id: tool.id,
-      name: tool.name,
-      ...(tool.config === undefined ? {} : { config: tool.config }),
+  if (standardPlugins !== undefined && standardPlugins.length > 0) {
+    plugins = resolvePluginsFromStandard(standardPlugins, personaPrefix, allow, deny)
+  } else {
+    const selectedTools = STANDARD_TOOLS.filter((entry) => {
+      if (allow !== undefined && !allow.some(token => matchesTool(entry, token))) return false
+      if (deny.some(token => matchesTool(entry, token))) return false
+      return true
     })
+
+    plugins = [
+      {
+        id: 'persona',
+        name: '@deepseek-ai/dsh-persona',
+        config: { prefix: personaPrefix },
+      },
+      {
+        id: 'agent-instructions',
+        name: '@deepseek-ai/dsh-agent-instructions',
+        config: { maxBytes: 65536 },
+      },
+      {
+        id: 'time-context',
+        name: '@deepseek-ai/dsh-time-context',
+      },
+    ]
+
+    if (selectedTools.some(t => t.key === 'skill')) {
+      plugins.push({ id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem' })
+    }
+    for (const tool of selectedTools) {
+      plugins.push({
+        id: tool.id,
+        name: tool.name,
+        ...(tool.config === undefined ? {} : { config: tool.config }),
+      })
+    }
   }
 
   return {
@@ -334,9 +462,10 @@ export function parseMarkdownAgentPreset(filename: string, raw: string): PresetD
 /**
  * Load all valid `*.md` preset definitions from one directory (non-recursive, no symlinks).
  * @param dir - Directory path to scan.
+ * @param options - Optional dynamic standard preset plugins for inheritance.
  * @returns Parsed preset definitions in sorted filename order.
  */
-export function loadAgentPresetsFromDir(dir: string): PresetDefinition[] {
+export function loadAgentPresetsFromDir(dir: string, options?: MarkdownPresetOptions): PresetDefinition[] {
   if (!existsSync(dir)) return []
   try {
     const dirStat = lstatSync(dir)
@@ -359,7 +488,7 @@ export function loadAgentPresetsFromDir(dir: string): PresetDefinition[] {
     const content = readPresetFileNoFollow(full, MAX_AGENT_FILE_BYTES)
     if (content === undefined) continue
     try {
-      const parsed = parseMarkdownAgentPreset(file, content)
+      const parsed = parseMarkdownAgentPreset(file, content, options)
       if (parsed !== undefined) result.push(parsed)
     } catch {
       // Skip malformed files without failing sibling presets.
@@ -371,12 +500,13 @@ export function loadAgentPresetsFromDir(dir: string): PresetDefinition[] {
 /**
  * Discover global dynamic markdown agent presets from `$DSH_HOME/agents`.
  * @param dshHome - Optional DSH home directory (defaults to `~/.dsh`).
+ * @param options - Optional dynamic standard preset plugins for inheritance.
  * @returns Global preset definitions keyed by their bare ids.
  */
-export function discoverGlobalAgentPresets(dshHome?: string): PresetDefinition[] {
+export function discoverGlobalAgentPresets(dshHome?: string, options?: MarkdownPresetOptions): PresetDefinition[] {
   const byId = new Map<string, PresetDefinition>()
   const homeRoot = dshHome !== undefined && dshHome.trim().length > 0 ? resolve(dshHome) : join(homedir(), '.dsh')
-  for (const preset of loadAgentPresetsFromDir(join(homeRoot, 'agents'))) {
+  for (const preset of loadAgentPresetsFromDir(join(homeRoot, 'agents'), options)) {
     byId.set(preset.id, preset)
   }
   return [...byId.values()]
@@ -387,13 +517,17 @@ export function discoverGlobalAgentPresets(dshHome?: string): PresetDefinition[]
  * Every returned preset id is scoped under `ws-<hash>/<localId>` so parallel workspaces
  * never collide or overwrite each other.
  * @param workspaceDir - Target workspace directory.
+ * @param options - Optional dynamic standard preset plugins for inheritance.
  * @returns Canonical workspace key, namespace prefix, and workspace-scoped preset definitions.
  */
-export function discoverWorkspaceAgentPresets(workspaceDir: string): WorkspacePresetDiscovery {
+export function discoverWorkspaceAgentPresets(
+  workspaceDir: string,
+  options?: MarkdownPresetOptions,
+): WorkspacePresetDiscovery {
   const workspaceKey = canonicalWorkspaceKey(workspaceDir)
   const namespace = workspacePresetNamespace(workspaceKey)
   const byId = new Map<string, PresetDefinition>()
-  for (const preset of loadAgentPresetsFromDir(join(workspaceKey, '.dsh', 'agents'))) {
+  for (const preset of loadAgentPresetsFromDir(join(workspaceKey, '.dsh', 'agents'), options)) {
     const scopedId = `${namespace}/${preset.id}`
     byId.set(scopedId, {
       ...preset,
@@ -412,15 +546,20 @@ export function discoverWorkspaceAgentPresets(workspaceDir: string): WorkspacePr
  * Global presets retain their bare ids while workspace presets are isolated under `ws-<hash>/<id>`.
  * @param workspaceDir - Optional active workspace directory.
  * @param dshHome - Optional DSH home directory (defaults to `$DSH_HOME` or `~/.dsh`).
+ * @param options - Optional dynamic standard preset plugins for inheritance.
  * @returns Combined preset definitions without cross-workspace collisions.
  */
-export function discoverDynamicAgentPresets(workspaceDir?: string, dshHome?: string): PresetDefinition[] {
+export function discoverDynamicAgentPresets(
+  workspaceDir?: string,
+  dshHome?: string,
+  options?: MarkdownPresetOptions,
+): PresetDefinition[] {
   const byId = new Map<string, PresetDefinition>()
-  for (const preset of discoverGlobalAgentPresets(dshHome)) {
+  for (const preset of discoverGlobalAgentPresets(dshHome, options)) {
     byId.set(preset.id, preset)
   }
   if (workspaceDir !== undefined && workspaceDir.trim().length > 0) {
-    const scoped = discoverWorkspaceAgentPresets(workspaceDir)
+    const scoped = discoverWorkspaceAgentPresets(workspaceDir, options)
     for (const preset of scoped.presets) {
       byId.set(preset.id, preset)
     }
@@ -451,11 +590,16 @@ export class DynamicPresetSyncManager {
     const loaded: string[] = []
     const removed: string[] = []
 
-    const globalPresets = discoverGlobalAgentPresets(dshHome)
+    const standardPlugins = hooks.getStandardPlugins?.()
+    const options: MarkdownPresetOptions | undefined = standardPlugins !== undefined && standardPlugins.length > 0
+      ? { standardPlugins }
+      : undefined
+
+    const globalPresets = discoverGlobalAgentPresets(dshHome, options)
     await this.syncBucket(this.globalEntries, globalPresets, hooks, loaded, removed)
 
     if (workspaceDir !== undefined && workspaceDir.trim().length > 0) {
-      const discovered = discoverWorkspaceAgentPresets(workspaceDir)
+      const discovered = discoverWorkspaceAgentPresets(workspaceDir, options)
       let bucket = this.workspaceBuckets.get(discovered.workspaceKey)
       if (bucket === undefined) {
         bucket = new Map<string, DynamicPresetEntry>()

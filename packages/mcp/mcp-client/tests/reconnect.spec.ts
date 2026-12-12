@@ -568,6 +568,29 @@ describe('reconnect supervisor', () => {
     staleHandler()
     expect(mockListTools).toHaveBeenCalledTimes(listCalls)
   })
+
+  it('dispose waits for an in-flight reconnectNow() chain to settle', async () => {
+    const conn = startConnection(ctx, stdioConfig(), resolveReconnectPolicy(undefined, 'mcp-client(srv): reconnect'))
+    await conn.ready
+
+    const closeGate: PromiseWithResolvers<void> = Promise.withResolvers()
+    mockClose.mockImplementationOnce(() => closeGate.promise)
+
+    const reconnecting = conn.reconnectNow()
+    await sleep(5)
+    let disposeDone = false
+    const disposing = conn.dispose().then(() => {
+      disposeDone = true
+    })
+
+    await sleep(10)
+    expect(disposeDone).toBe(false)
+
+    closeGate.resolve()
+    await reconnecting
+    await disposing
+    expect(disposeDone).toBe(true)
+  })
 })
 
 // ---- Policy resolution ----

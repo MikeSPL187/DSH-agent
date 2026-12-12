@@ -31,8 +31,28 @@ import type { SessionBtwFrame } from './types.ts'
 export const BTW_FALLBACK_SYSTEM_PROMPT =
   'Answer this brief ephemeral side-question directly and concisely using the conversation context. Do not call or request any tools.'
 
+/** Hard maximum length for a `session/btw` ephemeral prompt (32 KiB / characters). */
+export const MAX_BTW_PROMPT_CHARS = 32_768
+
 const BTW_QUESTION_PREAMBLE =
   '[Ephemeral side-question — answer directly and concisely using the conversation context. Do not call or request any tools.]'
+
+/**
+ * Validate and trim an ephemeral `session/btw` prompt against empty and oversized inputs.
+ * Checks raw length before trimming so whitespace-padded bombs are rejected in O(1).
+ * @param rawPrompt - Unvalidated caller prompt string.
+ * @returns Trimmed non-empty prompt within {@link MAX_BTW_PROMPT_CHARS}.
+ */
+export function normalizeBtwPrompt(rawPrompt: string): string {
+  if (rawPrompt.length > MAX_BTW_PROMPT_CHARS || Buffer.byteLength(rawPrompt, 'utf8') > MAX_BTW_PROMPT_CHARS * 4) {
+    throw new RangeError(`btw prompt must be at most ${MAX_BTW_PROMPT_CHARS} characters`)
+  }
+  const trimmed = rawPrompt.trim()
+  if (trimmed.length === 0) {
+    throw new RangeError('btw prompt must not be empty')
+  }
+  return trimmed
+}
 
 /** Default model route when the Session has not recorded a `request/header` yet. */
 export interface BtwRouteSelection {
@@ -192,6 +212,9 @@ export function formatBtwQuestion(question: string): string {
  * @returns Request payload ready for `ctx.llm.stream(...)`.
  */
 export function buildBtwRequest(input: BuildBtwRequestInput): BuiltBtwRequest {
+  if (input.question.length > MAX_BTW_PROMPT_CHARS) {
+    throw new RangeError(`btw prompt must be at most ${MAX_BTW_PROMPT_CHARS} characters`)
+  }
   let provider = input.defaultRoute.provider
   let model = input.defaultRoute.model
   let reasoningEffort = input.defaultRoute.reasoningEffort

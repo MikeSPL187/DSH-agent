@@ -32,7 +32,7 @@ import { installModelSelectionProjection } from './model-selection-projection.ts
 import { SessionSkillCatalog } from './skill-catalog.ts'
 import { SessionMediaReferences } from './media-references.ts'
 import { ArchivedSessionGate } from './archived-session-gate.ts'
-import { buildBtwRequest, streamBtwFrames } from './btw.ts'
+import { buildBtwRequest, normalizeBtwPrompt, streamBtwFrames } from './btw.ts'
 import type {
   ModelCatalog,
   SessionWorkspacePathApplication,
@@ -603,9 +603,11 @@ export class SessionController extends TypertRemoteService {
   @Remote({ mode: 'stream' })
   async *btw(request: SessionBtwRequest, signal: AbortSignal): AsyncIterable<SessionBtwFrame> {
     signal.throwIfAborted()
-    const question = request.prompt.trim()
-    if (question.length === 0) {
-      throw new RemoteError('gateway/bad-request', 'btw prompt must not be empty', {})
+    let question: string
+    try {
+      question = normalizeBtwPrompt(request.prompt)
+    } catch (error: unknown) {
+      throw new RemoteError('gateway/bad-request', error instanceof Error ? error.message : 'invalid btw prompt', {})
     }
     if (!this.ctx.remoteAccess.allows({ kind: 'session', id: request.sessionId })) {
       throw new RemoteError('session/not-found', `session "${request.sessionId}" not found`, { sessionId: request.sessionId })

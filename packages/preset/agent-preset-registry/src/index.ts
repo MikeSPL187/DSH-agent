@@ -31,6 +31,8 @@ export {
   workspacePresetNamespace,
   type DynamicPresetSyncHooks,
   type DynamicPresetSyncResult,
+  type MarkdownPresetOptions,
+  type PresetPluginRow,
   type WorkspacePresetDiscovery,
 } from './workspace-presets.ts'
 export { auditRows, leakedServices, type PresetMount, type RowAudit } from './mount.ts'
@@ -107,6 +109,10 @@ export class AgentPresetRegistry extends TypertRemoteService {
     return this.dynamicSync.sync(workspaceDir, process.env.DSH_HOME, {
       hasDefinition: (id: string): boolean => this.definitions.has(id),
       register: (definition: PresetDefinition): Promise<() => Promise<void>> => this.register(definition),
+      getStandardPlugins: (): readonly PresetPluginRow[] | undefined => {
+        const plugins = this.definitions.get('standard')?.config.plugins
+        return plugins !== undefined && plugins.length > 0 ? plugins : undefined
+      },
       onWarn: (message: string): void => { this.owner.logger.warn(message) },
     })
   }
