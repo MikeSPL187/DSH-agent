@@ -43,6 +43,15 @@ import {
 // start/end edges.
 import type { SubagentRunId } from '@deepseek-ai/dsh-subagent'
 import { parseClaudeCodeConfig, type ClaudeCodeHookConfig } from './config.ts'
+import { evaluateProjectHooksAccess } from './trust.ts'
+
+export {
+  computeSha256Hex,
+  evaluateProjectHooksAccess,
+  sha256Equals,
+  type ProjectHooksTrustDecision,
+  type ProjectHooksTrustInput,
+} from './trust.ts'
 
 export const name = 'hooks-claude-code'
 // `shell` runs hooks and `sessionProjections` supplies turn numbers; the rest
@@ -75,6 +84,12 @@ export interface Config {
   stderrSummaryMaxChars?: number
   /** Maximum consecutive forced Stop-hook continuations per turn (default 3). */
   maxStopContinuations?: number
+  /**
+   * Required user-approved SHA-256 hex digest authorizing project-local
+   * `<workdir>/.dsh/hooks.json` command hooks. When omitted or mismatched,
+   * project command hooks are completely disabled.
+   */
+  trustedSha256?: string
 }
 
 /** Default cap on consecutive Stop-hook forced continuations per turn. */
@@ -87,6 +102,7 @@ export const Config: z<Config> = z.object({
   defaultTimeoutMs: z.number().default(DEFAULT_HOOK_TIMEOUT_MS),
   stderrSummaryMaxChars: z.number().default(DEFAULT_STDERR_SUMMARY_MAX_CHARS),
   maxStopContinuations: z.number().default(DEFAULT_MAX_STOP_CONTINUATIONS),
+  trustedSha256: z.string(),
 })
 
 /**
@@ -131,9 +147,37 @@ export function apply(ctx: Context, config: Config): void {
   assertPositiveInteger('maxStopContinuations', maxStopContinuations)
   const defaultTimeoutMs = config.defaultTimeoutMs ?? DEFAULT_HOOK_TIMEOUT_MS
 
-  // Cache parsed hook files by `(path, projectDir)` + `mtimeMs` so per-session
-  // discovery adds negligible overhead while picking up edits immediately.
+  // Cache parsed hook files by `(path, projectDir)` + `mtimeMs` (or verified SHA-256
+  // for project hooks) so per-session discovery adds negligible overhead while
+  // picking up edits immediately.
   const fileCache = new Map<string, { mtimeMs: number; config: ClaudeCodeHookConfig }>()
+  const projectFileCache = new Map<string, ClaudeCodeHookConfig>()
+  const projectDenyWarnings = new Set<string>()
+
+  function warnProjectDeniedOnce(dedupKey: string, message: string): void {
+    if (projectDenyWarnings.has(dedupKey)) return
+    if (projectDenyWarnings.size > 128) projectDenyWarnings.clear()
+    projectDenyWarnings.add(dedupKey)
+    ctx.logger.warn(message)
+  }
+
+  function resolveSandboxMode(agent: Agent | undefined): string | undefined {
+    const sandboxPolicy = (ctx as unknown as {
+      get(name: string): {
+        resolve(request?: { session?: Agent['session'] }): { readonly mode: string }
+      } | undefined
+    }).get('sandboxPolicy')
+    if (sandboxPolicy !== undefined) {
+      return sandboxPolicy.resolve(agent === undefined ? {} : { session: agent.session }).mode
+    }
+    if (agent !== undefined) {
+      const mode = (ctx.sessionProjections as unknown as {
+        stateOf(session: Agent['session'], key: string): unknown
+      }).stateOf(agent.session, 'sandboxMode')
+      if (typeof mode === 'string') return mode
+    }
+    return undefined
+  }
 
   function readHooksFile(filePath: string, effectiveProjectDir: string | undefined, warnOnMissing: boolean): ClaudeCodeHookConfig {
     if (!existsSync(filePath)) {
@@ -165,12 +209,70 @@ export function apply(ctx: Context, config: Config): void {
     }
   }
 
+  function readTrustedProjectHooksFile(
+    filePath: string,
+    effectiveProjectDir: string | undefined,
+    agent: Agent | undefined,
+  ): ClaudeCodeHookConfig {
+    const sandboxMode = resolveSandboxMode(agent)
+    const decision = evaluateProjectHooksAccess({
+      filePath,
+      ...(config.trustedSha256 === undefined ? {} : { trustedSha256: config.trustedSha256 }),
+      ...(sandboxMode === undefined ? {} : { sandboxMode }),
+    })
+    if (!decision.allowed) {
+      if (decision.reason === 'read-only') {
+        if (existsSync(filePath)) {
+          warnProjectDeniedOnce(
+            `${filePath}:read-only`,
+            `hooks-claude-code: project command hooks in "${filePath}" are blocked in read-only mode`,
+          )
+        }
+      } else if (decision.reason === 'untrusted') {
+        warnProjectDeniedOnce(
+          `${filePath}:untrusted:${decision.sha256 ?? ''}`,
+          `hooks-claude-code: blocked untrusted project hooks "${filePath}" (sha256=${decision.sha256 ?? 'unknown'}); user approval via trustedSha256 is required`,
+        )
+      } else if (decision.reason === 'hash-mismatch') {
+        warnProjectDeniedOnce(
+          `${filePath}:mismatch:${decision.sha256 ?? ''}`,
+          `hooks-claude-code: blocked project hooks "${filePath}" because sha256=${decision.sha256 ?? 'unknown'} does not match trustedSha256`,
+        )
+      } else if (decision.reason === 'invalid') {
+        warnProjectDeniedOnce(
+          `${filePath}:invalid:${decision.error ?? ''}`,
+          `hooks-claude-code: could not load project hook config "${filePath}": ${decision.error ?? 'invalid file'}`,
+        )
+      }
+      return {}
+    }
+    try {
+      const cacheKey = `${filePath}\0${effectiveProjectDir ?? ''}\0${decision.sha256}`
+      const cached = projectFileCache.get(cacheKey)
+      if (cached !== undefined) return cached
+      const raw: unknown = JSON.parse(decision.raw)
+      const result = parseClaudeCodeConfig(raw, {
+        ...config.pluginRoot !== undefined ? { pluginRoot: config.pluginRoot } : {},
+        ...effectiveProjectDir !== undefined ? { projectDir: effectiveProjectDir } : {},
+      })
+      for (const s of result.skipped) {
+        ctx.logger.warn(`hooks-claude-code: skipping unsupported "${s.type}" hook on ${s.event} (only command hooks run)`)
+      }
+      if (projectFileCache.size > 64) projectFileCache.clear()
+      projectFileCache.set(cacheKey, result.config)
+      return result.config
+    } catch (error: unknown) {
+      ctx.logger.warn(`hooks-claude-code: could not parse project hook config "${filePath}": ${String(error)}`)
+      return {}
+    }
+  }
+
   // Parse explicit process-level configPath eagerly for immediate startup diagnostics.
   const staticParsed = config.configPath !== undefined && config.configPath.trim().length > 0
     ? readHooksFile(config.configPath, config.projectDir, true)
     : {}
 
-  function resolveHooksFor(workdir: string | undefined): ClaudeCodeHookConfig {
+  function resolveHooksFor(workdir: string | undefined, agent: Agent | undefined): ClaudeCodeHookConfig {
     const projectDir = config.projectDir ?? workdir
     const dshHome = process.env.DSH_HOME && process.env.DSH_HOME.trim().length > 0
       ? resolve(process.env.DSH_HOME)
@@ -182,7 +284,7 @@ export function apply(ctx: Context, config: Config): void {
       configs.push(readHooksFile(globalPath, projectDir, false))
     }
     if (projectPath !== undefined && projectPath !== config.configPath && projectPath !== globalPath) {
-      configs.push(readHooksFile(projectPath, projectDir, false))
+      configs.push(readTrustedProjectHooksFile(projectPath, projectDir, agent))
     }
     return mergeHookConfigs(...configs)
   }
@@ -217,7 +319,7 @@ export function apply(ctx: Context, config: Config): void {
     const workdir = opts.agent === undefined ? undefined
       : opts.directory === 'committed' ? ctx.workingDirectory.get(opts.agent.session)
         : await ctx.workingDirectory.ensure(opts.agent, opts.signal)
-    const activeConfig = resolveHooksFor(workdir)
+    const activeConfig = resolveHooksFor(workdir, opts.agent)
     const groups = selectHookGroups(activeConfig[point], matchQuery, 'claude-code')
     if (groups.length === 0) return mergeHookOutputs([])
     const outputs: HookOutput[] = []

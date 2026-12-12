@@ -430,6 +430,8 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     rootHolder[MCP_INSPECTOR_REGISTRY_KEY] = registry
   }
 
+  let reconnectChain: Promise<void> = Promise.resolve()
+
   const handle: ConnectionHandle = {
     ready,
     instructions: () => serverInstructions,
@@ -462,26 +464,30 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
         return []
       }
     },
-    async reconnectNow(): Promise<void> {
-      if (disposed) return
-      if (reconnectTimer !== undefined) {
-        clearTimeout(reconnectTimer)
-        reconnectTimer = undefined
-      }
-      const close = closeClient
-      client = undefined
-      closeClient = undefined
-      connectedAt = undefined
-      failedAttempts = 0
-      status = 'connecting'
-      recordLog('info', 'manual reconnect requested')
-      if (close !== undefined) {
-        await close()
-      }
-      await settling
-      if (disposed) return
-      settling = connectGeneration(false)
-      await settling
+    reconnectNow(): Promise<void> {
+      const run = reconnectChain.then(async () => {
+        if (disposed) return
+        if (reconnectTimer !== undefined) {
+          clearTimeout(reconnectTimer)
+          reconnectTimer = undefined
+        }
+        const close = closeClient
+        client = undefined
+        closeClient = undefined
+        connectedAt = undefined
+        failedAttempts = 0
+        status = 'connecting'
+        recordLog('info', 'manual reconnect requested')
+        if (close !== undefined) {
+          await close()
+        }
+        await settling
+        if (disposed) return
+        settling = connectGeneration(false)
+        await settling
+      })
+      reconnectChain = run.catch(() => undefined)
+      return run
     },
     resources: {
       async request(request, exec): Promise<JsonValue> {

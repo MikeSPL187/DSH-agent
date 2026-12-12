@@ -1,6 +1,7 @@
 /** Creates a new Git branch and checkout, then changes the calling Session's working directory. */
 
 import { randomUUID } from 'node:crypto'
+import { join, resolve } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -11,9 +12,11 @@ import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { PREPARE_DIRECTORY } from './directory.ts'
 import { runCommand } from './process.ts'
 import type { ProcessConfig } from './process.ts'
+import { buildDisabledFilterOverrides, isStrictlyWithinPool, segmentsWithin } from './security.ts'
 import type { CreatedWorktree, CreateWorktreeRequest, RemovedWorktree, WorktreeEntry } from './types.ts'
 
 export type { CreatedWorktree, CreateWorktreeRequest, RemovedWorktree, WorktreeEntry } from './types.ts'
+export { buildDisabledFilterOverrides, isStrictlyWithinPool, segmentsWithin } from './security.ts'
 
 /**
  * Parse `git worktree list --porcelain` output into structured entries.
@@ -198,9 +201,10 @@ export class WorktreeService extends Service {
   }
 
   /**
-   * Remove a linked Git worktree (never the primary repository checkout).
+   * Remove a linked Git worktree strictly inside the configured worktree pool
+   * (defaults to `.agents/worktrees`, never the primary repository checkout or symlinks).
    * @param agent - calling agent whose working directory selects the repository.
-   * @param targetPath - absolute checkout path to remove.
+   * @param targetPath - checkout path inside the worktree pool to remove.
    * @param force - pass `--force` when removing a dirty worktree.
    * @param signal - cancellation signal.
    * @returns removal confirmation.
@@ -220,16 +224,68 @@ export class WorktreeService extends Service {
     const rootOutput = await run(cwd, ['rev-parse', '--show-toplevel'])
     const rootTarget = await this.ctx.fs.resolve(rootOutput.stdout.replace(/\r?\n$/, ''), { cwd, signal: operationSignal })
     const repositoryRoot = this.ctx.fs.processPath(rootTarget)
+    const poolLexical = resolve(repositoryRoot, this.config.directory)
+    await this.assertNoSymlinksUnder(repositoryRoot, poolLexical, true, operationSignal)
+    const poolTarget = await this.ctx.fs.resolve(this.config.directory, { cwd: repositoryRoot, signal: operationSignal })
+    const poolPath = this.ctx.fs.processPath(poolTarget)
+    if (!isStrictlyWithinPool(repositoryRoot, poolPath)) {
+      throw new Error(`worktree pool escapes repository root: ${poolPath}`)
+    }
+    const candidateLexical = resolve(repositoryRoot, trimmed)
+    if (candidateLexical === repositoryRoot) {
+      throw new Error('cannot remove the primary repository worktree')
+    }
+    if (!isStrictlyWithinPool(poolPath, candidateLexical)) {
+      throw new Error(`worktree removal target must be inside ${this.config.directory} pool`)
+    }
+    await this.assertNoSymlinksUnder(poolPath, candidateLexical, true, operationSignal)
+    const targetInfo = await this.ctx.fs.lstat(candidateLexical, undefined, operationSignal)
+    if (targetInfo === undefined || targetInfo.type !== 'directory') {
+      throw new Error('worktree removal target must be an existing directory, not a symlink')
+    }
     const resolvedTarget = await this.ctx.fs.resolve(trimmed, { cwd: repositoryRoot, signal: operationSignal })
     const canonicalTarget = this.ctx.fs.processPath(resolvedTarget)
     if (canonicalTarget === repositoryRoot) {
       throw new Error('cannot remove the primary repository worktree')
+    }
+    if (!isStrictlyWithinPool(poolPath, canonicalTarget)) {
+      throw new Error(`worktree removal target resolves outside ${this.config.directory} pool`)
     }
     const args = force
       ? ['worktree', 'remove', '--force', '--', canonicalTarget]
       : ['worktree', 'remove', '--', canonicalTarget]
     await run(repositoryRoot, args)
     return { removed: true, path: canonicalTarget }
+  }
+
+  private async assertNoSymlinksUnder(
+    baseDir: string,
+    targetPath: string,
+    requireExists: boolean,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const segments = segmentsWithin(baseDir, targetPath)
+    if (segments === undefined) {
+      throw new Error(`worktree path escapes allowed root: ${targetPath}`)
+    }
+    let current = baseDir
+    for (const [index, segment] of segments.entries()) {
+      current = join(current, segment)
+      const info = await this.ctx.fs.lstat(current, undefined, signal)
+      if (info === undefined) {
+        if (requireExists) {
+          throw new Error(`worktree path does not exist: ${current}`)
+        }
+        return
+      }
+      if (info.type === 'symlink') {
+        throw new Error(`symbolic links are not permitted in worktree paths: ${current}`)
+      }
+      const isLast = index === segments.length - 1
+      if (!isLast && info.type !== 'directory') {
+        throw new Error(`worktree path component is not a directory: ${current}`)
+      }
+    }
   }
 
   private resolve(request: CreateWorktreeRequest): WorktreeSpec {
@@ -256,33 +312,35 @@ export class WorktreeService extends Service {
     const baseCommit = base.stdout.trim()
     const existing = await run(repositoryRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], [0, 1])
     if (existing.exitCode === 0) throw new Error(`worktree branch already exists: ${branch}`)
+    const poolLexical = resolve(repositoryRoot, this.config.directory)
+    await this.assertNoSymlinksUnder(repositoryRoot, poolLexical, false, signal)
     const pool = await this.ctx.fs.resolve(this.config.directory, { cwd: repositoryRoot, signal })
     const poolPath = this.ctx.fs.processPath(pool)
+    if (!isStrictlyWithinPool(repositoryRoot, poolPath)) {
+      throw new Error(`worktree pool escapes repository root: ${poolPath}`)
+    }
+    const destinationLexical = resolve(poolPath, branch)
+    await this.assertNoSymlinksUnder(poolPath, destinationLexical, false, signal)
     const destination = await this.ctx.fs.resolve(branch, { cwd: poolPath, signal })
     const path = this.ctx.fs.processPath(destination)
+    if (!isStrictlyWithinPool(poolPath, path)) {
+      throw new Error(`worktree destination escapes pool directory: ${path}`)
+    }
     if (await this.ctx.fs.lstat(path, undefined, signal) !== undefined) throw new Error(`worktree path already exists: ${path}`)
     try {
       await runCommand(this.ctx, this.config, policy, repositoryRoot,
         [this.config.nodeCommand, '--input-type=module', '-e', PREPARE_DIRECTORY, poolPath, path], signal)
-      await run(repositoryRoot, ['--work-tree', repositoryRoot, 'worktree', 'add', '--no-checkout', '-b', branch, '--', path, baseCommit])
+      const repoConfigured = await run(repositoryRoot, ['config', '--null', '--name-only', '--get-regexp', '^filter\\.'], [0, 1])
+      const addOverrides = buildDisabledFilterOverrides(repoConfigured.stdout)
+      await run(
+        repositoryRoot,
+        ['--work-tree', repositoryRoot, 'worktree', 'add', '--no-checkout', '-b', branch, '--', path, baseCommit],
+        undefined,
+        addOverrides,
+      )
       const configured = await run(path, ['config', '--null', '--name-only', '--get-regexp', '^filter\\.'], [0, 1])
-      const drivers = new Set<string>()
-      for (const key of configured.stdout.split('\0')) {
-        const separator = key.lastIndexOf('.')
-        if (separator > 'filter.'.length && ['clean', 'smudge', 'process', 'required'].includes(key.slice(separator + 1))) {
-          drivers.add(key.slice('filter.'.length, separator))
-        }
-      }
-      const overrides: NodeJS.ProcessEnv = { GIT_CONFIG_COUNT: String(drivers.size * 4) }
-      let index = 0
-      for (const driver of drivers) {
-        for (const attribute of ['clean', 'smudge', 'process', 'required']) {
-          overrides[`GIT_CONFIG_KEY_${index}`] = `filter.${driver}.${attribute}`
-          overrides[`GIT_CONFIG_VALUE_${index}`] = attribute === 'required' ? 'false' : ''
-          index++
-        }
-      }
-      await run(path, ['--work-tree', path, 'reset', '--hard', '--no-recurse-submodules', baseCommit], undefined, overrides)
+      const checkoutOverrides = buildDisabledFilterOverrides(`${repoConfigured.stdout}\0${configured.stdout}`)
+      await run(path, ['--work-tree', path, 'reset', '--hard', '--no-recurse-submodules', baseCommit], undefined, checkoutOverrides)
       const canonicalPath = enter ? await this.ctx.workingDirectory.set(agent, path, signal) : path
       return { path: canonicalPath, branch, baseCommit, repositoryRoot }
     } catch (error) {

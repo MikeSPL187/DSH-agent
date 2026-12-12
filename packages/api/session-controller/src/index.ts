@@ -6,7 +6,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-fs'
 import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { errorChain, ReasoningEffortId, type MessageSource, type RequestMessage } from '@deepseek-ai/dsh-llm'
+import { errorChain, ReasoningEffortId, type MessageSource } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-client-file-upload'
 import { canOpenNativePath, nativeFileManager, nativeFileApplications, openNativeFileApplication, openNativeAssociatedPath, revealNativePath } from '@deepseek-ai/dsh-native-command'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -32,6 +32,7 @@ import { installModelSelectionProjection } from './model-selection-projection.ts
 import { SessionSkillCatalog } from './skill-catalog.ts'
 import { SessionMediaReferences } from './media-references.ts'
 import { ArchivedSessionGate } from './archived-session-gate.ts'
+import { buildBtwRequest, streamBtwFrames } from './btw.ts'
 import type {
   ModelCatalog,
   SessionWorkspacePathApplication,
@@ -609,78 +610,32 @@ export class SessionController extends TypertRemoteService {
     if (!this.ctx.remoteAccess.allows({ kind: 'session', id: request.sessionId })) {
       throw new RemoteError('session/not-found', `session "${request.sessionId}" not found`, { sessionId: request.sessionId })
     }
-    const inspection = await this.inspect(request.sessionId, signal)
+    let inspection: SessionInspection
+    try {
+      inspection = await this.inspect(request.sessionId, signal)
+    } catch (error: unknown) {
+      if (error instanceof RemoteError) throw error
+      yield { type: 'error', message: errorChain(error) }
+      return
+    }
     signal.throwIfAborted()
 
-    let { provider, model, reasoningEffort } = this.ctx.agentDefaultModel.currentSelection()
-    const messages: RequestMessage[] = []
-    for (const event of inspection.events) {
-      if (event.type === 'request/header') {
-        provider = event.data.header.config.provider
-        model = event.data.header.config.model
-        reasoningEffort = event.data.header.config.reasoningEffort
-      } else if (event.type === 'user/message') {
-        const text = event.data.content
-          .filter((b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text')
-          .map(b => b.text)
-          .join('')
-        if (text.length > 0) {
-          messages.push({ role: 'user', content: [{ type: 'text', text }] })
-        }
-      } else if (event.type === 'assistant/message') {
-        const text = event.data.message.content
-          .filter((b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text')
-          .map(b => b.text)
-          .join('')
-        if (text.length > 0) {
-          messages.push({ ...event.data.message, content: [{ type: 'text', text }] })
-        }
-      }
-    }
-    // Keep the most recent turns bounded for low-latency ephemeral answers.
-    const recent = messages.length > 40 ? messages.slice(messages.length - 40) : messages
-    recent.push({ role: 'user', content: [{ type: 'text', text: question }] })
+    const liveSession = this.ctx.sessions.get(request.sessionId)
+    const built = buildBtwRequest({
+      events: inspection.events,
+      ...(liveSession === undefined ? {} : { surfaceMessages: liveSession.deriveMessages() }),
+      defaultRoute: this.ctx.agentDefaultModel.currentSelection(),
+      question,
+      ...(request.maxTokens === undefined ? {} : { maxTokens: request.maxTokens }),
+    })
 
-    let inputTokens: number | undefined
-    let outputTokens: number | undefined
-    const maxTokens = request.maxTokens !== undefined && request.maxTokens > 0
-      ? Math.min(request.maxTokens, 4096)
-      : 1024
-    for await (const chunk of this.ctx.llm.stream({
-      provider,
-      model,
-      ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
-      system: 'Answer this brief ephemeral side-question directly and concisely using the conversation context. Do not call or request any tools.',
-      messages: recent,
-      tools: [],
-      maxTokens,
+    yield* streamBtwFrames(
+      () => this.ctx.llm.stream({
+        ...built,
+        signal,
+      }),
       signal,
-    })) {
-      if (chunk.type === 'text-delta' && chunk.text.length > 0) {
-        yield { type: 'delta', text: chunk.text }
-      } else if (chunk.type === 'reasoning-delta' && chunk.text.length > 0) {
-        yield { type: 'reasoning', text: chunk.text }
-      } else if (chunk.type === 'usage') {
-        inputTokens = chunk.usage.inputTokens
-        outputTokens = chunk.usage.outputTokens
-      } else if (chunk.type === 'finish') {
-        if (chunk.reason.kind === 'error') {
-          yield { type: 'error', message: chunk.reason.failure.message }
-          return
-        }
-        yield {
-          type: 'done',
-          ...(inputTokens === undefined ? {} : { inputTokens }),
-          ...(outputTokens === undefined ? {} : { outputTokens }),
-        }
-        return
-      }
-    }
-    yield {
-      type: 'done',
-      ...(inputTokens === undefined ? {} : { inputTokens }),
-      ...(outputTokens === undefined ? {} : { outputTokens }),
-    }
+    )
   }
 
   /**

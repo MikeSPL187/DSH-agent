@@ -12,8 +12,13 @@ import { scopeChainOf, scopeOf } from '@deepseek-ai/dsh-scope'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
-import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import { boundContextSummary, createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, ContextFormed } from '@deepseek-ai/dsh-llm'
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'tool-subagent-worktree': { kind: 'tool-subagent-worktree' } & ContextFormed
+  }
+}
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session } from '@deepseek-ai/dsh-session'
 import {
@@ -21,7 +26,7 @@ import {
   delegationDepthOf,
   parentAgentOptionsForDelegation,
 } from '@deepseek-ai/dsh-subagent'
-import type { SubagentProvider } from '@deepseek-ai/dsh-subagent'
+import type { SubagentActivation, SubagentProvider } from '@deepseek-ai/dsh-subagent'
 import {
   assertAllowedModelSelection,
   hasConfiguredLlmSelection,
@@ -38,6 +43,15 @@ import {
   subagentModelSelectionProjectionDefinition,
   subagentModelSelectionPolicy,
 } from './model-selection-state.ts'
+import { finalizeSubagentWorktree } from './worktree-lifecycle.ts'
+
+export {
+  finalizeSubagentWorktree,
+  inspectWorktreeChanges,
+  type FinalizeSubagentWorktreeOptions,
+  type SubagentWorktreeOutcome,
+  type WorktreeChangeSummary,
+} from './worktree-lifecycle.ts'
 
 export const name = 'tool-subagent'
 export const inject = ['tools', 'subagents', 'systemPrompt', 'sessionProjections']
@@ -322,21 +336,34 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
           }
           exec.signal.throwIfAborted()
           let childCwd = args.cwd
+          let createdWorktree: {
+            readonly path: string
+            readonly branch: string
+            readonly baseCommit?: string
+          } | undefined
+          interface WorktreeServiceLike {
+            createDetached?(
+              agent: Agent,
+              request?: { name?: string; from?: string },
+              signal?: AbortSignal,
+            ): Promise<{ path: string; branch: string; baseCommit?: string }>
+            remove?(
+              agent: Agent,
+              targetPath: string,
+              force?: boolean,
+              signal?: AbortSignal,
+            ): Promise<{ removed: true; path: string }>
+          }
+          let worktreeService: WorktreeServiceLike | undefined
           if (args.worktree === true) {
-            const worktreeService = (runtimeCtx as unknown as {
-              get(name: string): {
-                createDetached?(
-                  agent: Agent,
-                  request?: { name?: string; from?: string },
-                  signal?: AbortSignal,
-                ): Promise<{ path: string }>
-              } | undefined
+            worktreeService = (runtimeCtx as unknown as {
+              get(name: string): WorktreeServiceLike | undefined
             }).get('worktrees')
             if (worktreeService === undefined || typeof worktreeService.createDetached !== 'function') {
               throw new Error('subagent worktree: true requires the worktree service to be mounted')
             }
-            const created = await worktreeService.createDetached(parent, {}, exec.signal)
-            childCwd = created.path
+            createdWorktree = await worktreeService.createDetached(parent, {}, exec.signal)
+            childCwd = createdWorktree.path
           }
           const maxDepth = runtimeCtx.subagents.resolveMaxDepth(config.maxDepth)
           const request = {
@@ -348,13 +375,64 @@ export async function apply(ctx: Context, config: Config, session?: Session): Pr
             ...maxDepth !== undefined ? { maxDepth } : {},
           }
 
-          const started = await runtimeCtx.subagents.startActivation({
-            provider: config.provider,
-            label: args.description,
-            request,
-            signal: exec.signal,
-            delivery: 'parent',
-          })
+          let started: SubagentActivation
+          try {
+            started = await runtimeCtx.subagents.startActivation({
+              provider: config.provider,
+              label: args.description,
+              request,
+              signal: exec.signal,
+              delivery: 'parent',
+            })
+          } catch (error: unknown) {
+            if (createdWorktree !== undefined && typeof worktreeService?.remove === 'function') {
+              try {
+                await worktreeService.remove(parent, createdWorktree.path, true)
+              } catch (cleanupError: unknown) {
+                runtimeCtx.logger.warn(`tool-subagent: failed to clean up worktree "${createdWorktree.path}" after launch failure: ${String(cleanupError)}`)
+              }
+            }
+            throw error
+          }
+          if (createdWorktree !== undefined) {
+            const allocated = createdWorktree
+            const svc = worktreeService
+            void started.result.then(() => undefined, () => undefined).then(async () => {
+              const outcome = await finalizeSubagentWorktree({
+                worktreePath: allocated.path,
+                branch: allocated.branch,
+                ...(allocated.baseCommit === undefined ? {} : { baseCommit: allocated.baseCommit }),
+                removeWorktree: async (targetPath: string, force: boolean): Promise<void> => {
+                  if (typeof svc?.remove === 'function') {
+                    await svc.remove(parent, targetPath, force)
+                  }
+                },
+              })
+              if (!outcome.cleaned) {
+                try {
+                  parent.inject(createUserMessage({
+                    content: [{
+                      type: 'text',
+                      text: JSON.stringify({
+                        subagentId: started.childId,
+                        worktreePath: outcome.worktreePath,
+                        branch: outcome.branch,
+                      }),
+                    }],
+                    source: {
+                      kind: 'tool-subagent-worktree',
+                      form: 'notice',
+                      summary: boundContextSummary(`Subagent ${started.childId} retained worktree ${outcome.branch} (${outcome.worktreePath})`),
+                    },
+                  }))
+                } catch (injectError: unknown) {
+                  runtimeCtx.logger.warn(`tool-subagent: failed to deliver worktree result for "${started.childId}": ${String(injectError)}`)
+                }
+              }
+            }).catch((finalizeError: unknown) => {
+              runtimeCtx.logger.warn(`tool-subagent: failed to finalize worktree "${allocated.path}": ${String(finalizeError)}`)
+            })
+          }
           return { kind: 'activation' as const, subagentId: started.childId }
         },
       })
