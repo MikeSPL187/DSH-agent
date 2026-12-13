@@ -88,6 +88,8 @@ export class JsonlSessionHandle implements SessionHandle {
   private observedLength = 0
   /** Routed live events awaiting their batching deadline (persistence-owned copies). */
   private buffered: SessionEvent[] = []
+  /** Events already validated & detached as lossless JSON (avoids double clone in enqueueLive + drainBuffered, AG-OPT-15). */
+  private readonly materializedEvents = new WeakSet<object>()
   private batchTimer: ReturnType<typeof setTimeout> | undefined
   /** Set when a drain failed; the automatic timer stays quiet until the next drain. */
   private drainPaused = false
@@ -272,7 +274,24 @@ export class JsonlSessionHandle implements SessionHandle {
    *   (the events stay buffered; the next {@link drainLive} retries loudly).
    */
   enqueueLive(event: SessionEvent, reportBackgroundFailure: (error: unknown) => void): void {
-    this.buffered.push(structuredClone(event))
+    if (this.materializedEvents.has(event)) {
+      this.buffered.push(event)
+    } else {
+      let owned: SessionEvent
+      try {
+        const detached = materializeAppendBatch([event])[0]
+        if (detached !== undefined) {
+          this.materializedEvents.add(detached)
+          owned = detached
+        } else {
+          owned = structuredClone(event)
+        }
+      } catch {
+        // Defer non-JSON validation failure to drainLive/reportBackgroundFailure to preserve async failure contract.
+        owned = structuredClone(event)
+      }
+      this.buffered.push(owned)
+    }
     if (this.batchTimer !== undefined || this.drainPaused) return
     this.batchTimer = setTimeout(() => {
       this.batchTimer = undefined
@@ -305,7 +324,11 @@ export class JsonlSessionHandle implements SessionHandle {
         // while-guard saw is still here when the chained turn runs.
         const batch = this.buffered.splice(0)
         try {
-          await this.persistContiguous(materializeAppendBatch(batch))
+          const ready = batch.every(item => this.materializedEvents.has(item))
+            ? batch
+            : materializeAppendBatch(batch)
+          for (const item of ready) this.materializedEvents.add(item)
+          await this.persistContiguous(ready)
         } catch (error: unknown) {
           this.buffered = batch.concat(this.buffered)
           this.drainPaused = true

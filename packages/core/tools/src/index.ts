@@ -650,13 +650,23 @@ function failureMessageFromContent(content: ContentBlock[]): string {
   return text.length > 0 ? text : 'tool result blocked by post-execute policy'
 }
 
+/** Deep-frozen lossless-JSON objects already materialized by this module (AG-OPT-15). */
+const materializedPresentations = new WeakSet<object>()
+
 /** Snapshot and freeze one durable tool-result projection or reject lossy data. */
 function materializePresentation<T>(candidate: T): T {
+  if (candidate !== null && typeof candidate === 'object' && materializedPresentations.has(candidate)) {
+    return candidate
+  }
   const detached = snapshotJsonValue(candidate)
   if (detached === undefined) {
     throw new TypeError('tool result must be losslessly JSON-serializable')
   }
-  return deepFreeze(detached)
+  const frozen = deepFreeze(detached)
+  if (frozen !== null && typeof frozen === 'object') {
+    materializedPresentations.add(frozen)
+  }
+  return frozen
 }
 
 /** Structured `{ name, code }` for a thrown HarnessError, else undefined. */
@@ -1829,6 +1839,8 @@ export class ToolRuntime extends Service {
 
   /** Registry-normalized results and the exact dispatch that validated each value. */
   private readonly canonicalResults = new WeakMap<object, ToolExecutionToken>()
+  /** Already materialized and deep-frozen final results (avoids redundant snapshotJsonValue passes, AG-OPT-15). */
+  private readonly materializedResults = new WeakSet<object>()
 
   /** Mark one registry-normalized result as canonical only for its owning dispatch. */
   private markCanonical<T extends ToolExecutionResult>(exec: ToolExecution, result: T): T {
@@ -1892,20 +1904,25 @@ export class ToolRuntime extends Service {
 
   /** Materialize the authoritative commit outcome once, immediately before `tools/result`. */
   private materializeFinalResult(result: ToolExecutionResult): ToolExecutionResult {
+    if (this.materializedResults.has(result)) return result
     const presentation = {
       content: result.content,
       ...result.meta !== undefined ? { meta: result.meta } : {},
       ...result.additionalContexts !== undefined ? { additionalContexts: result.additionalContexts } : {},
     }
     if (result.isError) {
-      return materializePresentation({ isError: true as const, error: result.error, ...presentation })
+      const frozen = materializePresentation({ isError: true as const, error: result.error, ...presentation })
+      this.materializedResults.add(frozen)
+      return frozen
     }
     const detached = materializePresentation({
       isError: false as const,
       ...presentation,
       ...result.concludesTurn === true ? { concludesTurn: true as const } : {},
     })
-    return deepFreeze({ ...detached, value: result.value })
+    const frozen = deepFreeze({ ...detached, value: result.value })
+    this.materializedResults.add(frozen)
+    return frozen
   }
 }
 

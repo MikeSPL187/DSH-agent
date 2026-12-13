@@ -143,8 +143,8 @@ interface WebPluginRecord {
   /** Loader resolution input that selected this package instance. */
   sourceKey: string
   meta: PkgMeta
-  /** Exact build artifact included in the startup batches. */
-  bundle: Buffer
+  /** Lazily loaded build artifact bytes (read only when an HTTP request actually asks for `/plugins/...`, AG-OPT-16). */
+  bundle: Buffer | undefined
   /** Pre-read filesystem baseline handed to the HMR watcher. */
   baseline: ClientArtifactBaseline
 }
@@ -155,7 +155,7 @@ interface ComboResource {
   rev: string
   clientPath: string
   fileName: string
-  bundle: Buffer
+  loadBundle: () => Buffer
 }
 
 /** One lazily materialized immutable response body. */
@@ -309,7 +309,7 @@ interface PreparedSource {
 
 /** Remove bundle-local debug directives and retain their stable generated-file name. */
 function prepareSource(resource: ComboResource): PreparedSource {
-  let source = resource.bundle.toString('utf8')
+  let source = resource.loadBundle().toString('utf8')
   const sourceUrl = SOURCE_URL_TRAILER.exec(source)?.[1]
   source = source.replace(SOURCE_URL_TRAILER, '').replace(SOURCE_MAP_TRAILER, '')
   if (!source.endsWith('\n')) source += '\n'
@@ -453,7 +453,10 @@ function buildCombo(
     rev: record.entry.rev,
     clientPath: record.meta.clientPath,
     fileName: 'client.js',
-    bundle: record.bundle,
+    loadBundle: (): Buffer => {
+      record.bundle ??= readFileSync(record.meta.clientPath)
+      return record.bundle
+    },
   }))
   const rev = revision ?? comboRevision(resources)
   const entries = resources.map(resource => resource.id)
@@ -737,10 +740,9 @@ export class ClientModuleRegistry extends Service {
     const baseline = this.captureArtifactBaseline(record.meta.clientPath)
     const rev = artifactRevision(baseline)
     if (rev === record.entry.rev) return rev
-    const bundle = readFileSync(record.meta.clientPath)
     record.baseline = baseline
     record.entry = graphRow(id, rev, record.meta)
-    record.bundle = bundle
+    record.bundle = undefined
     this.composed = this.compose()
     for (const notify of this.rebuildListeners) {
       // Containment: rebuilt() runs inside the HMR watch callback — a
@@ -857,8 +859,8 @@ export class ClientModuleRegistry extends Service {
       this.pkgMeta.set(sourceKey, null)
       return null
     }
-    const { packageName, path: pkgPath } = located
-    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as Record<string, unknown>
+    const { packageName, path: pkgPath, pkg: preloadedPkg } = located
+    const pkg = preloadedPkg ?? JSON.parse(readFileSync(pkgPath, 'utf8')) as Record<string, unknown>
     const dsh = pkg.dsh
     const decl = parseDshClient(
       packageName,
@@ -894,45 +896,50 @@ export class ClientModuleRegistry extends Service {
    * @param baseUrl - resolution base of the tree that owns the row.
    * @returns the manifest path, or `undefined` when the name resolves to no package root.
    */
-  private locatePkgJson(loaderName: string, baseUrl: string): { path: string; packageName: string } | undefined {
+  private locatePkgJson(
+    loaderName: string,
+    baseUrl: string,
+  ): { path: string; packageName: string; pkg?: Record<string, unknown> } | undefined {
     if (loaderName.startsWith('cordis:')) return undefined
     const pathLike = loaderName.startsWith('.') || loaderName.startsWith('file:') || isAbsolute(loaderName)
     const expectedPackageName = pathLike ? undefined : exactPackageSpecifier(loaderName)
     if (!pathLike && expectedPackageName === undefined) return undefined
+    const internal = this.ctx.loader.internal
+    if (internal !== undefined && typeof Reflect.get(internal, 'resolveSync') === 'function') {
+      try {
+        const moduleUrl = internal.version === 'v2'
+          ? internal.resolveSync(baseUrl, { specifier: loaderName, attributes: {} }).url
+          : internal.resolveSync(loaderName, baseUrl, {}).url
+        const found = this.nearestPackage(moduleUrl, expectedPackageName)
+        if (found !== undefined) return found
+      } catch {
+        // Fall through to Android installed-package fallback when enabled.
+      }
+      if (expectedPackageName !== undefined && androidHost()) {
+        return this.locateInstalledPackage(expectedPackageName, baseUrl)
+      }
+      return undefined
+    }
     if (expectedPackageName !== undefined && androidHost()) {
       const installed = this.locateInstalledPackage(expectedPackageName, baseUrl)
       if (installed !== undefined) return installed
     }
-    const internal = this.ctx.loader.internal
-    if (internal === undefined || typeof Reflect.get(internal, 'resolveSync') !== 'function') {
-      if (expectedPackageName === undefined) {
-        const moduleUrl = loaderName.startsWith('file:')
-          ? loaderName
-          : isAbsolute(loaderName) ? pathToFileURL(loaderName).href : new URL(loaderName, baseUrl).href
-        return this.nearestPackage(moduleUrl)
-      }
-      try {
-        return {
-          path: createRequire(baseUrl).resolve(`${expectedPackageName}/package.json`),
-          packageName: expectedPackageName,
-        }
-      } catch {
-        // Without Node internals the owning tree is the only resolver; an
-        // unresolvable name is classified exactly as below.
-        return undefined
-      }
+    if (expectedPackageName === undefined) {
+      const moduleUrl = loaderName.startsWith('file:')
+        ? loaderName
+        : isAbsolute(loaderName) ? pathToFileURL(loaderName).href : new URL(loaderName, baseUrl).href
+      return this.nearestPackage(moduleUrl)
     }
-    let moduleUrl: string
     try {
-      moduleUrl = internal.version === 'v2'
-        ? internal.resolveSync(baseUrl, { specifier: loaderName, attributes: {} }).url
-        : internal.resolveSync(loaderName, baseUrl, {}).url
+      return {
+        path: createRequire(baseUrl).resolve(`${expectedPackageName}/package.json`),
+        packageName: expectedPackageName,
+      }
     } catch {
-      // The Loader cannot resolve the name: its row cannot have imported, so
-      // the name is permanently not a client row.
+      // Without Node internals the owning tree is the only resolver; an
+      // unresolvable name is classified exactly as below.
       return undefined
     }
-    return this.nearestPackage(moduleUrl, expectedPackageName)
   }
 
   /**
@@ -941,17 +948,20 @@ export class ClientModuleRegistry extends Service {
    * when it can be read; without this the boot graph composes empty and the browser shell cannot start.
    * @param packageName - package to locate.
    * @param baseUrl - resolution base of the tree that owns the row.
-   * @returns the manifest path and package name, or `undefined`.
+   * @returns the manifest path, package name, and parsed manifest object, or `undefined`.
    */
-  private locateInstalledPackage(packageName: string, baseUrl: string): { path: string; packageName: string } | undefined {
+  private locateInstalledPackage(
+    packageName: string,
+    baseUrl: string,
+  ): { path: string; packageName: string; pkg: Record<string, unknown> } | undefined {
     const seen = new Set<string>()
-    const visit = (startDir: string): { path: string; packageName: string } | undefined => {
+    const visit = (startDir: string): { path: string; packageName: string; pkg: Record<string, unknown> } | undefined => {
       if (startDir.length === 0 || seen.has(startDir)) return undefined
       seen.add(startDir)
       const candidate = join(startDir, 'node_modules', packageName, 'package.json')
       try {
-        JSON.parse(readFileSync(candidate, 'utf8'))
-        return { path: candidate, packageName }
+        const parsed = JSON.parse(readFileSync(candidate, 'utf8')) as Record<string, unknown>
+        return { path: candidate, packageName, pkg: parsed }
       } catch (error: unknown) {
         // A missing or unreadable manifest is not this package; the search continues.
         void error
@@ -983,16 +993,17 @@ export class ClientModuleRegistry extends Service {
   private nearestPackage(
     moduleUrl: string,
     expectedPackageName?: string,
-  ): { path: string; packageName: string } | undefined {
+  ): { path: string; packageName: string; pkg: Record<string, unknown> } | undefined {
     if (!moduleUrl.startsWith('file:')) return undefined
     let dir = dirname(fileURLToPath(moduleUrl))
     while (true) {
       const candidate = join(dir, 'package.json')
       if (existsSync(candidate)) {
         try {
-          const name = (JSON.parse(readFileSync(candidate, 'utf8')) as { name?: unknown }).name
+          const parsed = JSON.parse(readFileSync(candidate, 'utf8')) as Record<string, unknown>
+          const name = parsed.name
           if (typeof name === 'string' && (expectedPackageName === undefined || name === expectedPackageName)) {
-            return { path: candidate, packageName: name }
+            return { path: candidate, packageName: name, pkg: parsed }
           }
         } catch {
           // An unreadable or malformed intermediate manifest cannot own the
@@ -1022,20 +1033,19 @@ export class ClientModuleRegistry extends Service {
   }
 
   /**
-   * Read the activation-time bundle snapshot.
+   * Stat-only activation-time bundle baseline (bytes are read lazily only when `/plugins/...` is requested, AG-OPT-16).
    * @param pkgName - package that declares the client bundle.
    * @param clientPath - absolute path of the built client artifact.
-   * @returns the immutable bytes plus the pre-read filesystem baseline.
-   * @throws {MissingClientBundleError} when the read fails with `ENOENT`; other filesystem errors are rethrown unchanged.
+   * @returns the pre-read filesystem baseline without eagerly buffering bytes in RAM.
+   * @throws {MissingClientBundleError} when stat fails with `ENOENT`; other filesystem errors are rethrown unchanged.
    */
   private initialBundleSnapshot(pkgName: string, clientPath: string): {
-    bundle: Buffer
+    bundle: Buffer | undefined
     baseline: ClientArtifactBaseline
   } {
     try {
       const baseline = this.captureArtifactBaseline(clientPath)
-      const bundle = readFileSync(clientPath)
-      return { bundle, baseline }
+      return { bundle: undefined, baseline }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       throw new MissingClientBundleError(pkgName, clientPath, error)
@@ -1184,13 +1194,16 @@ export class ClientModuleRegistry extends Service {
     const sourceMapUrl = chunkMapReference(fileName, record.entry.rev)
     // An on-demand chunk is read asynchronously: a host whose filesystem fetches
     // lazily requested files on first read can serve it without a blocking read.
-    const resource = async (): Promise<ComboResource> => ({
-      id: record.entry.id,
-      rev: record.entry.rev,
-      clientPath,
-      fileName,
-      bundle: await readFile(clientPath),
-    })
+    const resource = async (): Promise<ComboResource> => {
+      const chunkBytes = await readFile(clientPath)
+      return {
+        id: record.entry.id,
+        rev: record.entry.rev,
+        clientPath,
+        fileName,
+        loadBundle: () => chunkBytes,
+      }
+    }
     const response: LazyResponse = sourceMap
       ? {
         body: lazyBody(async () => buildComboSourceMap([await resource()], this.readSourceMap, fileName)),

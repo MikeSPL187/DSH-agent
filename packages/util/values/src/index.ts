@@ -36,6 +36,7 @@ function isIntrinsicObjectPrototype(value: object): boolean {
 /** Whether an array uses one realm's intrinsic `Array.prototype`, not a subclass or forged prototype. */
 function hasPlainArrayPrototype(value: unknown[]): boolean {
   const prototype: unknown = Object.getPrototypeOf(value)
+  if (prototype === Array.prototype) return true
   if (!Array.isArray(prototype) || !hasIntrinsicConstructor(prototype, 'Array')) return false
   const objectPrototype: unknown = Object.getPrototypeOf(prototype)
   return typeof objectPrototype === 'object'
@@ -46,8 +47,9 @@ function hasPlainArrayPrototype(value: unknown[]): boolean {
 /** Whether an object is a plain or null-prototype record from any JavaScript realm. */
 function hasPlainObjectPrototype(value: object): boolean {
   const prototype: unknown = Object.getPrototypeOf(value)
-  return prototype === null
-    || typeof prototype === 'object' && isIntrinsicObjectPrototype(prototype)
+  return prototype === Object.prototype
+    || prototype === null
+    || (typeof prototype === 'object' && isIntrinsicObjectPrototype(prototype))
 }
 
 /** Return every JSON-visible object key, or reject own data JSON would discard. */
@@ -78,13 +80,15 @@ function walkJsonValue(value: unknown, detach: boolean): JsonValue | true | unde
       root = item
     } else if (destination.kind === 'array') {
       destination.target[destination.index] = item
-    } else {
+    } else if (destination.key === '__proto__') {
       Object.defineProperty(destination.target, destination.key, {
         value: item,
         enumerable: true,
         configurable: true,
         writable: true,
       })
+    } else {
+      destination.target[destination.key] = item
     }
   }
 
