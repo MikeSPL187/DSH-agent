@@ -24,7 +24,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
@@ -448,16 +448,20 @@ function buildCombo(
   sourceMapOf: (clientPath: string) => Record<string, unknown> | undefined,
   revision?: string,
 ): ComboArtifact {
-  const resources = records.map(record => ({
-    id: record.entry.id,
-    rev: record.entry.rev,
-    clientPath: record.meta.clientPath,
-    fileName: 'client.js',
-    loadBundle: (): Buffer => {
-      record.bundle ??= readFileSync(record.meta.clientPath)
-      return record.bundle
-    },
-  }))
+  const resources = records.map((record) => {
+    const snapshot = record.bundle
+    return {
+      id: record.entry.id,
+      rev: record.entry.rev,
+      clientPath: record.meta.clientPath,
+      fileName: 'client.js',
+      loadBundle: (): Buffer => {
+        if (snapshot !== undefined) return snapshot
+        record.bundle ??= readFileSync(record.meta.clientPath)
+        return record.bundle
+      },
+    }
+  })
   const rev = revision ?? comboRevision(resources)
   const entries = resources.map(resource => resource.id)
   const url = comboUrl(entries, rev)
@@ -740,9 +744,10 @@ export class ClientModuleRegistry extends Service {
     const baseline = this.captureArtifactBaseline(record.meta.clientPath)
     const rev = artifactRevision(baseline)
     if (rev === record.entry.rev) return rev
+    const nextBundle = androidHost() ? undefined : readFileSync(record.meta.clientPath)
     record.baseline = baseline
     record.entry = graphRow(id, rev, record.meta)
-    record.bundle = undefined
+    record.bundle = nextBundle
     this.composed = this.compose()
     for (const notify of this.rebuildListeners) {
       // Containment: rebuilt() runs inside the HMR watch callback — a
@@ -1033,19 +1038,34 @@ export class ClientModuleRegistry extends Service {
   }
 
   /**
-   * Stat-only activation-time bundle baseline (bytes are read lazily only when `/plugins/...` is requested, AG-OPT-16).
+   * Capture activation-time bundle baseline and bytes.
+   * On Android (`DSH_ANDROID=1`, where HMR is disabled), skip eager RAM buffering and validate readability lazily (AG-OPT-16);
+   * on non-Android/HMR hosts, keep an immutable `Buffer` snapshot per generation so `previousBatchResponses` stays immutable.
    * @param pkgName - package that declares the client bundle.
    * @param clientPath - absolute path of the built client artifact.
-   * @returns the pre-read filesystem baseline without eagerly buffering bytes in RAM.
-   * @throws {MissingClientBundleError} when stat fails with `ENOENT`; other filesystem errors are rethrown unchanged.
+   * @returns the pre-read filesystem baseline and optional immutable byte snapshot.
+   * @throws {MissingClientBundleError} when stat/read fails with `ENOENT`; other filesystem errors are rethrown unchanged.
    */
   private initialBundleSnapshot(pkgName: string, clientPath: string): {
     bundle: Buffer | undefined
     baseline: ClientArtifactBaseline
   } {
     try {
-      const baseline = this.captureArtifactBaseline(clientPath)
-      return { bundle: undefined, baseline }
+      const stats = statSync(clientPath)
+      const baseline: ClientArtifactBaseline = {
+        path: clientPath,
+        mtimeMs: stats.mtimeMs,
+        ctimeMs: stats.ctimeMs,
+        size: stats.size,
+      }
+      if (androidHost()) {
+        if (stats.isDirectory()) {
+          throw Object.assign(new Error('EISDIR: illegal operation on a directory, read'), { code: 'EISDIR' })
+        }
+        accessSync(clientPath, constants.R_OK)
+        return { bundle: undefined, baseline }
+      }
+      return { bundle: readFileSync(clientPath), baseline }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       throw new MissingClientBundleError(pkgName, clientPath, error)

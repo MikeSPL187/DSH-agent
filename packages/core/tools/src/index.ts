@@ -650,23 +650,13 @@ function failureMessageFromContent(content: ContentBlock[]): string {
   return text.length > 0 ? text : 'tool result blocked by post-execute policy'
 }
 
-/** Deep-frozen lossless-JSON objects already materialized by this module (AG-OPT-15). */
-const materializedPresentations = new WeakSet<object>()
-
 /** Snapshot and freeze one durable tool-result projection or reject lossy data. */
 function materializePresentation<T>(candidate: T): T {
-  if (candidate !== null && typeof candidate === 'object' && materializedPresentations.has(candidate)) {
-    return candidate
-  }
   const detached = snapshotJsonValue(candidate)
   if (detached === undefined) {
     throw new TypeError('tool result must be losslessly JSON-serializable')
   }
-  const frozen = deepFreeze(detached)
-  if (frozen !== null && typeof frozen === 'object') {
-    materializedPresentations.add(frozen)
-  }
-  return frozen
+  return deepFreeze(detached)
 }
 
 /** Structured `{ name, code }` for a thrown HarnessError, else undefined. */

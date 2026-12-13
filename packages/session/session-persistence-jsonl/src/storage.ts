@@ -274,23 +274,14 @@ export class JsonlSessionHandle implements SessionHandle {
    *   (the events stay buffered; the next {@link drainLive} retries loudly).
    */
   enqueueLive(event: SessionEvent, reportBackgroundFailure: (error: unknown) => void): void {
-    if (this.materializedEvents.has(event)) {
-      this.buffered.push(event)
-    } else {
-      let owned: SessionEvent
-      try {
-        const detached = materializeAppendBatch([event])[0]
-        if (detached !== undefined) {
-          this.materializedEvents.add(detached)
-          owned = detached
-        } else {
-          owned = structuredClone(event)
-        }
-      } catch {
-        // Defer non-JSON validation failure to drainLive/reportBackgroundFailure to preserve async failure contract.
-        owned = structuredClone(event)
+    try {
+      for (const detached of materializeAppendBatch([event])) {
+        this.materializedEvents.add(detached)
+        this.buffered.push(detached)
       }
-      this.buffered.push(owned)
+    } catch {
+      // Defer non-JSON validation failure to drainLive/reportBackgroundFailure to preserve async failure contract.
+      this.buffered.push(structuredClone(event))
     }
     if (this.batchTimer !== undefined || this.drainPaused) return
     this.batchTimer = setTimeout(() => {
